@@ -1045,3 +1045,35 @@ def target_parallel_hand_retention(
             unflg += int(np.sum(~eff))
             total += int(eff.size)
     return float(unflg / total) if total > 0 else None
+
+
+def read_ddid_corr_types(ms_path: Path) -> dict[int, list[int]]:
+    """Map `DATA_DESC_ID -> CORR_TYPE` codes via `DATA_DESCRIPTION` and `POLARIZATION`."""
+    with open_ro_table(ms_path / "DATA_DESCRIPTION") as dd:
+        ddid_pol = [int(x) for x in dd.getcol("POLARIZATION_ID")]
+    with open_ro_table(ms_path / "POLARIZATION") as pt:
+        pol_corr = [
+            [int(c) for c in np.asarray(pt.getcell("CORR_TYPE", i)).ravel()]
+            for i in range(int(pt.nrows()))
+        ]
+    return {ddid: pol_corr[pid] for ddid, pid in enumerate(ddid_pol)}
+
+
+def ms_has_field_with_column(ms_path: Path, field_name: str, column: str) -> bool:
+    """True when `ms_path` exists, has `column`, and has at least one row on `field_name`."""
+    if not field_name or not (ms_path / "table.dat").is_file():
+        return False
+    fid = resolve_field_id_by_name(ms_path, field_name)
+    if fid is None:
+        return False
+    with open_ro_table(ms_path) as tb:
+        if column not in tb.colnames():
+            return False
+        sub = tb.query(f"FIELD_ID == {int(fid)}")
+        try:
+            return int(sub.nrows()) > 0
+        finally:
+            with contextlib.suppress(Exception):
+                sub.close()
+            with contextlib.suppress(Exception):
+                sub.done()

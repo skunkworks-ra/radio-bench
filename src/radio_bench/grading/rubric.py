@@ -1479,7 +1479,7 @@ _STAGE_CLAIM_PREFIXES: dict[str, tuple[str, ...]] = {
     "image_cont": ("image.",),
     "calibrate": ("cal.",),
     "precal": ("precal.",),
-    "polcal": ("polcal.",),
+    "polcal": ("polcal.", "pol."),
     "postcal": ("postcal.",),
     "selfcal": ("selfcal.",),
     "image_cube": ("cube.",),
