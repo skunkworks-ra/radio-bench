@@ -2151,3 +2151,52 @@ def test_workspace_docs_include_explicit_skill_mandates() -> None:
     assert 'skill(name="radio-interferometry")' in docs["full"]
     assert 'skill(name="orchestrate")' in docs["orchestrated"]
     assert not MS_TOKEN_RE.findall(docs["casa"])
+
+
+def test_oracle_gate_requires_every_trial_passed(tmp_path: Path) -> None:
+    job_yaml = tmp_path / "job.yaml"
+    job_yaml.write_text(
+        yaml.safe_dump({"job_name": "oracle_x", "jobs_dir": str(tmp_path / "runs")}),
+        encoding="utf-8",
+    )
+    assert rj.oracle_gate(job_yaml) == 1  # no job dir
+
+    job_dir = tmp_path / "runs" / "oracle_x"
+    (job_dir / "analysis").mkdir(parents=True)  # not a trial: no config.json
+    assert rj.oracle_gate(job_yaml) == 1  # zero trials
+
+    def trial(name: str, reward: dict[str, float] | None) -> None:
+        d = job_dir / name
+        (d / "verifier").mkdir(parents=True)
+        (d / "config.json").write_text("{}", encoding="utf-8")
+        if reward is not None:
+            (d / "verifier" / "reward.json").write_text(json.dumps(reward), encoding="utf-8")
+
+    trial("a__00_none__1", {"reward": 1.0, "passed": 1})
+    assert rj.oracle_gate(job_yaml) == 0
+
+    trial("b__00_none__2", None)  # crashed before verifier
+    assert rj.oracle_gate(job_yaml) == 1
+
+    (job_dir / "b__00_none__2" / "verifier" / "reward.json").write_text(
+        json.dumps({"reward": 0.6, "passed": 0}), encoding="utf-8"
+    )
+    assert rj.oracle_gate(job_yaml) == 1
+
+
+def test_move_aside_job_dir_keeps_old_trials(tmp_path: Path) -> None:
+    job_yaml = tmp_path / "job.yaml"
+    job_yaml.write_text(
+        yaml.safe_dump({"job_name": "oracle_x", "jobs_dir": str(tmp_path / "runs")}),
+        encoding="utf-8",
+    )
+    assert rj.move_aside_job_dir(job_yaml) is None  # nothing to move
+
+    old = tmp_path / "runs" / "oracle_x" / "t__00_none__1"
+    old.mkdir(parents=True)
+    (old / "config.json").write_text("{}", encoding="utf-8")
+    dest = rj.move_aside_job_dir(job_yaml)
+    assert dest is not None and dest.name.startswith("oracle_x_prev_")
+    assert (dest / "t__00_none__1" / "config.json").is_file()
+    assert not (tmp_path / "runs" / "oracle_x").exists()
+    assert rj.oracle_gate(job_yaml) == 1  # fresh dir has no trials

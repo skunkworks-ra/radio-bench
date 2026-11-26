@@ -319,10 +319,19 @@ def cmd_oracle(args: argparse.Namespace) -> None:
         ),
         dry=args.dry_run,
     )
+    if not args.dry_run:
+        from radio_bench.render_jobs import move_aside_job_dir
+
+        move_aside_job_dir(job_yaml_path(paths, job_name))
     run_cmd(
         [*py_cmd(args), "-m", "radio_bench.cli", "run-job", str(job_yaml_path(paths, job_name))],
         dry=args.dry_run,
     )
+    if not args.dry_run:
+        from radio_bench.render_jobs import oracle_gate
+
+        if oracle_gate(job_yaml_path(paths, job_name)) != 0:
+            raise SystemExit("oracle gate failed: not every trial passed")
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
