@@ -1226,11 +1226,46 @@ _STANDARD_CALIBRATORS = frozenset(
 )
 
 
-def find_split_leakage(specs: Sequence[TaskSpec], skills_dir: Path) -> list[str]:
-    """Return `file: name` hits where a non-dev suite's target or phase-cal name appears in skills.
+# OBSERVATION::PROJECT placeholders seen in shipped MSs (ALMA guide data, simulator output).
+_PLACEHOLDER_PROJECTS = frozenset({"T.B.D.", "CASA SIMULATION"})
+# Coordinate-style name: `G55.7+3.4` -> `G55`, `J1925+2106` -> `J1925`.
+_COORD_SUFFIX_RE = re.compile(r"^([^.+\-]+)[.+\-][\d.+\-]*\d$")
 
-    Standard calibrators (the VLA primary set, plus names in any suite's flux/bandpass/pol
-    roles) are exempt, since skills legitimately name them.
+
+def _same_sha(a: str, b: str) -> bool:
+    """True when two git shas (short or full) name the same commit."""
+    a, b = a.strip().lower(), b.strip().lower()
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
+
+
+def mcp_tools_list_path(skills_root: Path, pack_id: str) -> Path:
+    """Where the sidecar smoke persists the pack's MCP tools/list output (beside exported skills)."""
+    return skills_root / f"mcp_tools_{pack_id}.json"
+
+
+@functools.lru_cache(maxsize=64)
+def _ms_project_codes(input_ms: str) -> tuple[str, ...]:
+    """Distinct non-empty OBSERVATION::PROJECT values of `input_ms` (empty if no OBSERVATION)."""
+    obs = Path(input_ms) / "OBSERVATION"
+    if not (obs / "table.dat").is_file():
+        return ()
+    from radio_bench.grading.extractors.common import open_ro_table
+
+    with open_ro_table(obs) as tb:
+        vals = tb.getcol("PROJECT")
+    return tuple(sorted({str(v).strip() for v in vals if str(v).strip()}))
+
+
+def find_split_leakage(
+    specs: Sequence[TaskSpec], skills_dir: Path, mcp_tools_file: Path | None = None
+) -> list[str]:
+    """Return `file: term` hits where a non-dev suite's dataset name appears in skills or MCP tools.
+
+    Terms: target and phase-cal names, their coordinate short form (`G55.7+3.4` -> `G55`, at
+    least 3 characters), and the input MS OBSERVATION::PROJECT values. Standard calibrators
+    (the VLA primary set, plus names in any suite's flux/bandpass/pol roles) are exempt, since
+    skills legitimately name them. `mcp_tools_file` (sidecar tools/list JSON) is scanned as text
+    when it exists.
     """
     leak_names: set[str] = set()
     exempt: set[str] = set(_STANDARD_CALIBRATORS)
@@ -1243,16 +1278,30 @@ def find_split_leakage(specs: Sequence[TaskSpec], skills_dir: Path) -> list[str]
         if spec.split != "dev":
             for key in ("targets", "phase_cal"):
                 leak_names.update(str(n).strip() for n in roles.get(key) or [] if str(n).strip())
+            input_ms = getattr(spec, "input_ms", None)
+            if input_ms is not None:
+                leak_names.update(
+                    c
+                    for c in _ms_project_codes(str(input_ms))
+                    if c.upper() not in _PLACEHOLDER_PROJECTS
+                )
+    for n in list(leak_names):
+        m = _COORD_SUFFIX_RE.match(n)
+        if m and len(m.group(1)) >= 3:
+            leak_names.add(m.group(1))
     names = sorted(n for n in leak_names if n.upper() not in exempt)
-    if not names or not skills_dir.is_dir():
+    if not names:
         return []
+    files = sorted(skills_dir.rglob("*.md")) if skills_dir.is_dir() else []
+    if mcp_tools_file is not None and mcp_tools_file.is_file():
+        files.append(mcp_tools_file)
     patterns = {
         n: re.compile(rf"(?<![\w+-]){re.escape(n)}(?![\w+-])", re.IGNORECASE) for n in names
     }
     hits: list[str] = []
-    for md in sorted(skills_dir.rglob("*.md")):
-        text = md.read_text(encoding="utf-8", errors="replace")
-        hits.extend(f"{md}: {n}" for n, pat in patterns.items() if pat.search(text))
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits.extend(f"{path}: {n}" for n, pat in patterns.items() if pat.search(text))
     return hits
 
 
@@ -1313,8 +1362,21 @@ def build_all_tasks(
         if not specs:
             raise FileNotFoundError("No tasks loaded from suites/*/suite.toml")
 
-    for _p_cfg, p_skills_dir, _p_sha in pack_bundles:
-        leaks = find_split_leakage(specs, p_skills_dir)
+    for p_cfg, p_skills_dir, p_sha in pack_bundles:
+        tools_file: Path | None = mcp_tools_list_path(eff_skills_dir, p_cfg.pack_id)
+        try:
+            tools_sha = str(
+                json.loads(tools_file.read_text(encoding="utf-8")).get("analyst_sha") or ""
+            )
+        except (OSError, ValueError, AttributeError):
+            tools_sha = None
+        if tools_sha is None:
+            print(f"WARNING: MCP tool schemas not leak-scanned, missing or unreadable {tools_file}")
+            tools_file = None
+        elif not _same_sha(tools_sha, p_sha):
+            print(f"WARNING: MCP tool schemas not leak-scanned, {tools_file} is from another sha")
+            tools_file = None
+        leaks = find_split_leakage(specs, p_skills_dir, tools_file)
         if leaks:
             raise ValueError(
                 "Reference/held-out dataset names found in exported skills:\n" + "\n".join(leaks)

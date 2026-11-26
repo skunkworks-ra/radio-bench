@@ -211,10 +211,13 @@ class StreamableHTTPMCPClient:
         self.notify("notifications/initialized", {})
         return res
 
-    def list_tools(self) -> list[str]:
+    def list_tool_defs(self) -> list[dict[str, Any]]:
         res = self.request("tools/list", {})
         tools = res.get("tools", [])
-        return [str(t["name"]) for t in tools if isinstance(t, dict) and "name" in t]
+        return [t for t in tools if isinstance(t, dict) and "name" in t]
+
+    def list_tools(self) -> list[str]:
+        return [str(t["name"]) for t in self.list_tool_defs()]
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return self.request("tools/call", {"name": name, "arguments": arguments})
@@ -690,6 +693,7 @@ def check_mcp_sidecar_http(
     total_probed = 0
     total_passed = 0
     failures: list[dict[str, Any]] = []
+    tool_defs_by_server: dict[str, list[dict[str, Any]]] = {}
     sidecar_uid_ok = False
     sidecar_detail_ok = False
     sidecar_detail_path = ""
@@ -809,7 +813,12 @@ def check_mcp_sidecar_http(
                         continue
 
                     try:
-                        advertised = client.list_tools()
+                        tool_defs = client.list_tool_defs()
+                        advertised = [str(t["name"]) for t in tool_defs]
+                        tool_defs_by_server[server_name] = [
+                            {k: t.get(k) for k in ("name", "description", "inputSchema")}
+                            for t in tool_defs
+                        ]
                     except Exception as exc:
                         failures.append(
                             {
@@ -998,6 +1007,27 @@ def check_mcp_sidecar_http(
             check=False,
         )
 
+    # Persist tools/list (names, descriptions, inputSchema) for the build-tasks split-leak guard.
+    mcp_tools_file = ""
+    if tool_defs_by_server and set(tool_defs_by_server) == set(server_counts):
+        from radio_bench.build_tasks import mcp_tools_list_path
+
+        out_file = mcp_tools_list_path(resolved_cfg.exported_skills_dir, pack.pack_id)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(
+            json.dumps(
+                {
+                    "pack_id": pack.pack_id,
+                    "analyst_sha": expected_sha,
+                    "servers": tool_defs_by_server,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        mcp_tools_file = str(out_file)
+
     ok = (
         total_advertised == expected_total
         and total_probed == expected_total
@@ -1012,6 +1042,7 @@ def check_mcp_sidecar_http(
         "pack_id": pack.pack_id,
         "sidecar_image": sidecar_image,
         "analyst_sha": expected_sha,
+        "mcp_tools_file": mcp_tools_file,
         "sidecar_uid_1000_ok": sidecar_uid_ok,
         "sidecar_detail_ok": sidecar_detail_ok,
         "sidecar_detail_path": sidecar_detail_path,
