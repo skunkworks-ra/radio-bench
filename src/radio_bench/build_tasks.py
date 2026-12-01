@@ -778,7 +778,7 @@ def _build_environment_compose(
         ]
     )
     if has_tools:
-        oc_mcp_doc = {
+        oc_mcp_doc: dict[str, Any] = {
             "mcp": {
                 srv["name"]: {
                     "type": "remote",
@@ -789,6 +789,8 @@ def _build_environment_compose(
                 for srv in _mcp_servers_for_ports(mcp_ports)
             }
         }
+        if arm == ARM_ORCHESTRATED:
+            oc_mcp_doc["default_agent"] = "orchestrate"
         escaped_oc_jsonc = shlex.quote(json.dumps(oc_mcp_doc, indent=2))
         ports_tuple = tuple(int(p) for p in mcp_ports.values())
         tcp_probe = (
@@ -981,6 +983,13 @@ def _stage_skills_and_workspace(
             exported_skills_dir / "agents" / "opencode",
             seed_ws / ".opencode" / "agents",
         )
+        if (exported_skills_dir / "agents" / "opencode" / "orchestrate.md").is_file():
+            oc_ws_cfg = seed_ws / "opencode.json"
+            oc_ws_cfg.write_text(
+                json.dumps({"default_agent": "orchestrate"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(oc_ws_cfg, 0o644)
 
     return True
 

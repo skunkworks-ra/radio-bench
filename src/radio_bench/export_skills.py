@@ -229,6 +229,7 @@ def _adapt_claude_stage_agent(raw_agent: str, stage: str, adapted_cmd: str) -> s
     out_lines: list[str] = []
     in_frontmatter = False
     fm_count = 0
+    skipping_skill_bullet = False
     for line in lines:
         if line.strip() == "---":
             fm_count += 1
@@ -237,14 +238,128 @@ def _adapt_claude_stage_agent(raw_agent: str, stage: str, adapted_cmd: str) -> s
             continue
         if in_frontmatter and line.lstrip().startswith("model:"):
             continue
+        if not in_frontmatter:
+            if line.lstrip().startswith("1. Call the Skill tool once"):
+                skipping_skill_bullet = True
+                out_lines.append(
+                    "1. Follow the embedded stage command specification below directly "
+                    "(do not call the Skill tool)."
+                )
+                continue
+            if skipping_skill_bullet:
+                if line.lstrip().startswith("2.") or line.strip() == "":
+                    skipping_skill_bullet = False
+                else:
+                    continue
         out_lines.append(line)
     cmd_body = _strip_yaml_frontmatter(adapted_cmd)
     out_lines.extend(
         [
             "",
-            "Stage command specification (follow directly if Skill lookup is unavailable):",
+            "Stage command specification (embedded; follow directly):",
             "",
             cmd_body.strip(),
+            "",
+        ]
+    )
+    return "\n".join(out_lines)
+
+
+def _adapt_claude_orchestrate_agent(raw_agent: str) -> str:
+    text = _sanitize_dashes(raw_agent)
+    text = _strip_plugin_mcp_prefixes(text)
+    for stage in STAGE_NAMES:
+        text = text.replace(f"radio-analyst:{stage}-stage", f"{stage}-stage")
+    text = text.replace("radio-analyst:orchestrate", "orchestrate")
+    text = text.replace("radio-analyst:radio-interferometry", "radio-interferometry")
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    in_frontmatter = False
+    fm_count = 0
+    for line in lines:
+        if line.strip() == "---":
+            fm_count += 1
+            in_frontmatter = fm_count == 1
+            out_lines.append(line)
+            continue
+        if in_frontmatter and line.lstrip().startswith("model:"):
+            continue
+        if in_frontmatter and line.lstrip().startswith("tools:"):
+            extra: list[str] = []
+            if "Write" not in line:
+                extra.append("Write")
+            if "mcp__ms-inspect__ms_antenna_amp_stats" not in line:
+                extra.append("mcp__ms-inspect__ms_antenna_amp_stats")
+            if extra:
+                line = line.rstrip() + ", " + ", ".join(extra)
+        out_lines.append(line)
+    out_lines.extend(
+        [
+            "",
+            "In this workspace, Write and mcp__ms-inspect__ms_antenna_amp_stats are granted "
+            "so you can produce /workspace/inspect_summary.json when the task asks for it.",
+            "",
+        ]
+    )
+    return "\n".join(out_lines)
+
+
+def _adapt_opencode_orchestrate_agent(raw_agent: str) -> str:
+    text = _sanitize_dashes(raw_agent)
+    text = _strip_plugin_mcp_prefixes(text)
+    for stage in STAGE_NAMES:
+        text = text.replace(f"radio-analyst:{stage}-stage", f"{stage}-stage")
+    text = text.replace(".claude/skills/orchestrate", "/skills/orchestrate")
+    text = text.replace(".claude/skills/radio-interferometry", "/skills/radio-interferometry")
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    in_frontmatter = False
+    fm_count = 0
+    section = ""
+    for line in lines:
+        if line.strip() == "---":
+            fm_count += 1
+            in_frontmatter = fm_count == 1
+            out_lines.append(line)
+            continue
+        if in_frontmatter:
+            stripped = line.strip()
+            if stripped == "tools:":
+                section = "tools"
+            elif stripped == "permission:":
+                section = "permission"
+            elif not line.startswith(" "):
+                section = ""
+            if line.lstrip().startswith("model:"):
+                continue
+            if section == "tools":
+                if stripped == "write: false":
+                    line = line.replace("write: false", "write: true")
+                elif stripped == "skill: false":
+                    line = line.replace("skill: false", "skill: true")
+                out_lines.append(line)
+                if stripped == "ms-inspect_ms_field_list: true":
+                    out_lines.append("  ms-inspect_ms_antenna_amp_stats: true")
+                continue
+            if section == "permission":
+                if stripped == "edit: deny":
+                    line = line.replace("edit: deny", "edit: allow")
+                elif stripped == "skill: deny":
+                    line = line.replace("skill: deny", "skill: allow")
+                out_lines.append(line)
+                if stripped == "read: allow":
+                    out_lines.append("  write: allow")
+                elif stripped == "ms-inspect_ms_field_list: allow":
+                    out_lines.append("  ms-inspect_ms_antenna_amp_stats: allow")
+                continue
+        out_lines.append(line)
+    out_lines.extend(
+        [
+            "",
+            "In this workspace, write, skill, and ms-inspect_ms_antenna_amp_stats are granted "
+            "so you can load /skills/orchestrate/SKILL.md and write "
+            "/workspace/inspect_summary.json directly with the write tool (do NOT spawn a "
+            "general subagent to write it).",
             "",
         ]
     )
@@ -1743,6 +1858,22 @@ def export_skills(
             encoding="utf-8",
         )
         opencode_out.chmod(0o644)
+
+    if "agents/orchestrate.md" in tar_texts:
+        orch_claude = claude_agents_dir / "orchestrate.md"
+        orch_claude.write_text(
+            _adapt_claude_orchestrate_agent(tar_texts["agents/orchestrate.md"]),
+            encoding="utf-8",
+        )
+        orch_claude.chmod(0o644)
+
+    if ".opencode/agents/orchestrate.md" in tar_texts:
+        orch_opencode = opencode_agents_dir / "orchestrate.md"
+        orch_opencode.write_text(
+            _adapt_opencode_orchestrate_agent(tar_texts[".opencode/agents/orchestrate.md"]),
+            encoding="utf-8",
+        )
+        orch_opencode.chmod(0o644)
 
     # 3. Emit dataset-blind CASA-native steelman skill tree under casa/skills/.
     casa_skills_root = target_dir / "casa" / "skills"
