@@ -1,0 +1,824 @@
+"""Unit tests for CHTC WISC-PATH-EP pack, submit template rendering, runner helpers, and Harbor import."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from harbor.models.job.config import JobConfig
+from harbor.models.job.result import JobResult
+from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.result import TrialResult
+
+from radio_bench.analysis.collect import collect_single_trial, discover_trial_dirs
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHTC_DIR = REPO_ROOT / "scripts" / "chtc"
+
+
+def _load_script_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+chtc_bundle = _load_script_module("chtc_bundle_mod", CHTC_DIR / "chtc_bundle.py")
+run_ep_agent = _load_script_module("run_ep_agent_mod", CHTC_DIR / "run_ep_agent.py")
+run_ep_verifier = _load_script_module("run_ep_verifier_mod", CHTC_DIR / "run_ep_verifier.py")
+
+
+def _make_compiled_task(root: Path, variant_name: str = "s2_e2e_synth__ra_local__11_full") -> Path:
+    task_dir = root / variant_name
+    (task_dir / "environment" / "data" / "input.ms").mkdir(parents=True)
+    (task_dir / "environment" / "data" / "input.ms" / "table.dat").write_bytes(b"ms-bytes")
+    (task_dir / "environment" / "seed_workspace").mkdir(parents=True)
+    (task_dir / "environment" / "seed_workspace" / "AGENTS.md").write_text(
+        "Working directory: `/workspace`\n", encoding="utf-8"
+    )
+    (task_dir / "environment" / "skills" / "radio-interferometry").mkdir(parents=True)
+    (task_dir / "environment" / "skills" / "radio-interferometry" / "SKILL.md").write_text(
+        "Skill content\n", encoding="utf-8"
+    )
+    (task_dir / "environment" / "seed_workspace" / "empty_subdir").mkdir(parents=True)
+    (task_dir / "environment" / "docker-compose.yaml").write_text(
+        "services: {}\n", encoding="utf-8"
+    )
+
+    # External file + symlink inside seed_workspace to verify dereference=True.
+    ext_file = root / "external_note.txt"
+    ext_file.write_text("dereferenced payload\n", encoding="utf-8")
+    (task_dir / "environment" / "seed_workspace" / "linked_note.txt").symlink_to(ext_file)
+
+    (task_dir / "solution").mkdir(parents=True)
+    (task_dir / "solution" / "solve.py").write_text("print('oracle')\n", encoding="utf-8")
+    (task_dir / "solution" / "solve.sh").write_text(
+        "#!/bin/sh\npython solve.py\n", encoding="utf-8"
+    )
+
+    (task_dir / "tests").mkdir(parents=True)
+    (task_dir / "tests" / "extract_config.json").write_text(
+        '{"suite_id": "synth"}\n', encoding="utf-8"
+    )
+    (task_dir / "tests" / "rubric.json").write_text(
+        '{"task_id": "s2_e2e_synth"}\n', encoding="utf-8"
+    )
+    (task_dir / "tests" / "ground_truth.json").write_text('{"flux": 1.0}\n', encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (task_dir / "tests" / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
+
+    (task_dir / "instruction.md").write_text(
+        "Reduce `/workspace/input.ms` using skills in `/skills`.\n", encoding="utf-8"
+    )
+    (task_dir / "task.toml").write_text(
+        f"""schema_version = "1.4"
+
+[metadata]
+task_id = "{variant_name}"
+base_task = "s2_e2e_synth"
+pack_id = "ra_local"
+arm = "11_full"
+suite = "synth"
+stage = "e2e"
+
+[agent]
+user = "analyst"
+timeout_sec = 1800.0
+
+[environment]
+cpus = 4
+memory_mb = 8192
+workdir = "/workspace"
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 600.0
+""",
+        encoding="utf-8",
+    )
+    return task_dir
+
+
+def _write_tar_gz(tar_path: Path, files: dict[str, bytes | str]) -> Path:
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    stage = tar_path.parent / f"_stage_{tar_path.stem}"
+    stage.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, mode="w:gz") as tf:
+        for rel, content in files.items():
+            fpath = stage / rel
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                fpath.write_bytes(content)
+            else:
+                fpath.write_text(content, encoding="utf-8")
+            tf.add(fpath, arcname=rel)
+    return tar_path
+
+
+def _sample_opencode_jsonl() -> str:
+    events = [
+        {
+            "type": "step_start",
+            "timestamp": 1764680001000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {"id": "prt_start_1", "type": "step-start"},
+        },
+        {
+            "type": "reasoning",
+            "timestamp": 1764680002000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {"id": "prt_reas_1", "type": "reasoning", "text": "Inspect MS fields first."},
+        },
+        {
+            "type": "tool_use",
+            "timestamp": 1764680003000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {
+                "id": "prt_tool_1",
+                "callID": "call_inspect_1",
+                "type": "tool",
+                "tool": "ms-inspect_ms_field_list",
+                "state": {
+                    "status": "completed",
+                    "input": {"ms_path": "/srv/scratch/workspace/input.ms"},
+                    "output": '{"fields": ["3C286", "TARGET"]}',
+                },
+            },
+        },
+        {
+            "type": "tool_use",
+            "timestamp": 1764680004000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {
+                "id": "prt_tool_2",
+                "callID": "call_bash_1",
+                "type": "tool",
+                "tool": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "ls /srv/scratch/workspace"},
+                    "output": "input.ms\ninspect_summary.json\n",
+                },
+            },
+        },
+        {
+            "type": "text",
+            "timestamp": 1764680005000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {
+                "id": "prt_txt_1",
+                "type": "text",
+                "text": "Completed VLA continuum reduction.",
+            },
+        },
+        {
+            "type": "step_finish",
+            "timestamp": 1764680006000,
+            "sessionID": "ses_chtc_test_001",
+            "part": {
+                "id": "prt_fin_1",
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.0,
+                "tokens": {
+                    "input": 1200,
+                    "output": 350,
+                    "reasoning": 100,
+                    "cache": {"read": 800, "write": 0},
+                },
+            },
+        },
+    ]
+    return "\n".join(json.dumps(ev) for ev in events) + "\n"
+
+
+def test_pack_excludes_oracle_tests_and_compose_and_dereferences(tmp_path: Path) -> None:
+    task_dir = _make_compiled_task(tmp_path)
+    out_dir = tmp_path / "packed"
+
+    summary = chtc_bundle.pack_task(task_dir, out_dir)
+    assert summary["task_id"] == "s2_e2e_synth__ra_local__11_full"
+    assert summary["arm"] == "11_full"
+
+    task_tar = Path(summary["task_bundle"])
+    tests_tar = Path(summary["tests_bundle"])
+    assert task_tar.is_file()
+    assert tests_tar.is_file()
+
+    with tarfile.open(task_tar, mode="r:gz") as tf:
+        members = tf.getmembers()
+        names = [m.name for m in members]
+        assert "task.toml" in names
+        assert "instruction.md" in names
+        assert "environment/data/input.ms/table.dat" in names
+        assert "environment/seed_workspace/AGENTS.md" in names
+        assert "environment/seed_workspace/empty_subdir" in names
+        assert "environment/skills/radio-interferometry/SKILL.md" in names
+        assert "environment/seed_workspace/linked_note.txt" in names
+
+        # Dereference check: symlink must be packed as regular file.
+        linked = tf.getmember("environment/seed_workspace/linked_note.txt")
+        assert linked.isfile() and not linked.issym()
+
+        # Zero oracle, tests, or docker-compose leaks in agent task bundle.
+        for forbidden in (
+            "solve.py",
+            "solve.sh",
+            "solution/",
+            "tests/",
+            "ground_truth.json",
+            "rubric.json",
+            "extract_config.json",
+            "docker-compose.yaml",
+        ):
+            assert not any(forbidden in n for n in names), f"Unexpected {forbidden!r} in {names}"
+
+    with tarfile.open(tests_tar, mode="r:gz") as tf:
+        tnames = tf.getnames()
+        assert "extract_config.json" in tnames
+        assert "rubric.json" in tnames
+        assert "ground_truth.json" in tnames
+        assert "test.sh" in tnames
+        assert "docker-compose.yaml" not in tnames
+
+    # Verify --exclude-data omits environment/data/ for OSDF-staged large MS.
+    out_nodata = tmp_path / "packed_nodata"
+    summary_nodata = chtc_bundle.pack_task(task_dir, out_nodata, exclude_data=True)
+    with tarfile.open(summary_nodata["task_bundle"], mode="r:gz") as tf:
+        assert not any(n.startswith("environment/data/") for n in tf.getnames())
+
+
+def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
+    agent_sub_path = tmp_path / "agent.sub"
+    agent_sub = chtc_bundle.render_agent_sub(
+        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
+        data_osdf_url=f"{chtc_bundle.OSDF_INPUTS_PREFIX}/3c391_input.tar.zst",
+        cpus=8,
+        memory="28 GB",
+        disk="30 GB",
+        timeout_sec=1800,
+        out_path=agent_sub_path,
+    )
+    assert agent_sub_path.is_file()
+    assert "HoldReasonCode == 12" not in agent_sub
+    assert "HoldReasonCode == 13" in agent_sub
+    assert "(NumJobStarts ?: 0) == 0" in agent_sub
+    assert "log =" not in agent_sub
+    assert "out/" not in agent_sub
+    assert "/home/" not in agent_sub
+    assert '+DESIRED_Sites = "WISC-PATH"' in agent_sub
+    assert 'requirements = (GLIDEIN_Site == "WISC-PATH")' in agent_sub
+    assert '+JobDurationCategory = "Medium"' in agent_sub
+    assert "max_retries = 0" in agent_sub
+    assert "encrypt_input_files = jetstream.key" in agent_sub
+    assert "transfer_output_files = out, ws_handoff.tar.zst" in agent_sub
+    assert (
+        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/handoff_$(Cluster)_$(Process).tar.zst"
+        in agent_sub
+    )
+    assert "--data-tar 3c391_input.tar.zst" in agent_sub
+
+    # Query strings in OSDF URLs must be stripped when forming local --data-tar/--handoff-tar names.
+    q_agent = chtc_bundle.render_agent_sub(
+        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
+        data_osdf_url=f"{chtc_bundle.OSDF_INPUTS_PREFIX}/3c391_input.tar.zst?version=2",
+    )
+    assert "--data-tar 3c391_input.tar.zst " in q_agent
+    q_ver = chtc_bundle.render_verifier_sub(
+        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-verifier-v1.sif",
+        handoff_osdf_url="osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/handoff_1_0.tar.zst?foo=bar",
+    )
+    assert "--handoff-tar handoff_1_0.tar.zst " in q_ver
+
+    smoke_agent_sub = chtc_bundle.render_agent_sub(
+        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
+        key_file=None,
+        smoke=True,
+    )
+    assert "encrypt_input_files" not in smoke_agent_sub
+    assert "--smoke" in smoke_agent_sub
+
+    handoff_url = (
+        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/"
+        "handoff_1392000_0.tar.zst"
+    )
+    verifier_sub = chtc_bundle.render_verifier_sub(
+        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-verifier-v1.sif",
+        handoff_osdf_url=handoff_url,
+        cpus=4,
+        memory="12 GB",
+        disk="10 GB",
+    )
+    assert "HoldReasonCode == 12" not in verifier_sub
+    assert "HoldReasonCode == 13" in verifier_sub
+    assert "log =" not in verifier_sub
+    assert "transfer_output_files = out\n" in verifier_sub
+    assert "out/" not in verifier_sub
+    assert "/home/" not in verifier_sub
+    assert handoff_url in verifier_sub
+
+    # Negative hygiene checks.
+    with pytest.raises(ValueError, match="HoldReasonCode == 12"):
+        chtc_bundle.validate_submit_text(agent_sub + "\n# HoldReasonCode == 12\n")
+    with pytest.raises(ValueError, match="log ="):
+        chtc_bundle.validate_submit_text(agent_sub + "\nlog = job.log\n")
+    with pytest.raises(ValueError, match="trailing slash"):
+        chtc_bundle.validate_submit_text(
+            agent_sub.replace(
+                "transfer_output_files = out, ws_handoff.tar.zst",
+                "transfer_output_files = out/, ws_handoff.tar.zst",
+            )
+        )
+    with pytest.raises(ValueError, match="/home/"):
+        chtc_bundle.validate_submit_text(agent_sub + "\n# /home/user/foo\n")
+
+
+def test_import_round_trip_validates_harbor_and_collect(tmp_path: Path) -> None:
+    task_dir = _make_compiled_task(tmp_path)
+    tars_dir = tmp_path / "ep_outputs"
+    job_dir = tmp_path / "runs" / "chtc_mvp_muse_glimmer"
+
+    agent_tar = _write_tar_gz(
+        tars_dir / "agent_result_1.tar.gz",
+        {
+            "opencode.txt": _sample_opencode_jsonl(),
+            "mcp_sidecar.log": "[mcp-sidecar] started ms-inspect\n",
+            "instruction.md": "Reduce /srv/scratch/workspace/input.ms\n",
+            "task_meta.json": json.dumps(
+                {
+                    "task_id": "s2_e2e_synth__ra_local__11_full",
+                    "arm": "11_full",
+                    "agent_timeout_sec": 1800.0,
+                    "verifier_timeout_sec": 600.0,
+                    "metadata": {
+                        "task_id": "s2_e2e_synth__ra_local__11_full",
+                        "base_task": "s2_e2e_synth",
+                        "pack_id": "ra_local",
+                        "arm": "11_full",
+                        "suite": "synth",
+                        "stage": "e2e",
+                    },
+                }
+            ),
+            "agent_meta.json": json.dumps(
+                {
+                    "started_at": "2026-12-02T17:00:00+00:00",
+                    "finished_at": "2026-12-02T17:10:00+00:00",
+                    "agent_setup_started_at": "2026-12-02T17:00:00+00:00",
+                    "agent_setup_finished_at": "2026-12-02T17:00:10+00:00",
+                    "agent_execution_started_at": "2026-12-02T17:00:10+00:00",
+                    "agent_execution_finished_at": "2026-12-02T17:09:55+00:00",
+                    "agent_name": "opencode",
+                    "agent_version": "1.19.5",
+                    "model_name": "jetstream/muse-glimmer",
+                    "base_url": "https://llm.jetstream-cloud.org/api/v1",
+                    "api_key_env": "JETSTREAM_API_KEY",
+                    "api_format": "openai_chat_completions",
+                    "disable_web_search": True,
+                    "context_window_tokens": 131072,
+                    "max_output_tokens": 32000,
+                    "arm": "11_full",
+                    "opencode_exit_code": 0,
+                    "timed_out": False,
+                    "exception_type": None,
+                    "exception_message": None,
+                    "exception_traceback": None,
+                    "exception_occurred_at": None,
+                }
+            ),
+            "workspace_logs/inspect_summary.json": '{"flux_calibrator": "3C286"}\n',
+        },
+    )
+
+    verifier_tar = _write_tar_gz(
+        tars_dir / "verifier_result_1.tar.gz",
+        {
+            "reward.json": json.dumps({"reward": 0.9994, "passed": 1}),
+            "metrics.json": json.dumps(
+                {
+                    "schema_version": "0.2",
+                    "task_id": "s2_e2e_synth",
+                    "suite_id": "synth_vla_d",
+                    "stage": "e2e",
+                    "pass_reward_min": 0.85,
+                    "reward": 0.9994,
+                    "passed": True,
+                    "subscores": {"calibration": 1.0, "image": 0.9988},
+                    "truth": {},
+                    "measured": {},
+                }
+            ),
+            "test-stdout.txt": '{"task_id": "s2_e2e_synth", "reward": 0.9994, "passed": 1}\n',
+            "test-stderr.txt": "",
+            "verifier_meta.json": json.dumps(
+                {
+                    "started_at": "2026-12-02T17:11:00+00:00",
+                    "finished_at": "2026-12-02T17:12:30+00:00",
+                    "verifier_exit_code": 0,
+                    "timed_out": False,
+                    "exception_type": None,
+                    "exception_message": None,
+                    "exception_traceback": None,
+                    "exception_occurred_at": None,
+                }
+            ),
+        },
+    )
+
+    job_cfg_yaml = tmp_path / "job_config.yaml"
+    job_cfg_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "job_name": "chtc_mvp_muse_glimmer",
+                "n_attempts": 1,
+                "n_concurrent_trials": 1,
+                "agents": [
+                    {
+                        "import_path": "radio_bench.agents:RadioBenchOpenCode",
+                        "model_name": "jetstream/muse-glimmer",
+                        "base_url": "https://llm.jetstream-cloud.org/api/v1",
+                        "model_api_key_name": "JETSTREAM_API_KEY",
+                        "model_api_format": "openai_chat_completions",
+                        "kwargs": {"version": "1.19.5", "disable_web_search": True},
+                    }
+                ],
+                "tasks": [{"path": str(task_dir), "source": task_dir.parent.name}],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    summary = chtc_bundle.import_trial(
+        agent_tar=agent_tar,
+        verifier_tar=verifier_tar,
+        job_dir=job_dir,
+        job_config_yaml=job_cfg_yaml,
+        task_dir=task_dir,
+    )
+    assert summary["task_name"] == "s2_e2e_synth__ra_local__11_full"
+    assert summary["trajectory_written"] is True
+    assert summary["n_total_trials"] == 1
+
+    trial_dir = Path(summary["trial_dir"])
+    assert (trial_dir / "verifier" / "test-stdout.txt").is_file()
+    assert (trial_dir / "verifier" / "test-stderr.txt").is_file()
+    assert (trial_dir / "agent" / "trajectory.json").is_file()
+    assert (trial_dir / "artifacts" / "workspace_logs" / "inspect_summary.json").is_file()
+
+    # Validate all four Harbor 0.26.0 Pydantic schemas directly from disk JSON.
+    t_cfg = TrialConfig.model_validate_json((trial_dir / "config.json").read_text(encoding="utf-8"))
+    t_res = TrialResult.model_validate_json((trial_dir / "result.json").read_text(encoding="utf-8"))
+    j_cfg = JobConfig.model_validate_json((job_dir / "config.json").read_text(encoding="utf-8"))
+    j_res = JobResult.model_validate_json((job_dir / "result.json").read_text(encoding="utf-8"))
+
+    assert t_res.task_name == "s2_e2e_synth__ra_local__11_full"
+    assert t_res.agent_info.name == "opencode"
+    assert t_res.agent_info.version == "1.19.5"
+    assert t_res.agent_info.model_info is not None
+    assert t_res.agent_info.model_info.name == "muse-glimmer"
+    assert t_res.agent_info.model_info.provider == "jetstream"
+    assert t_res.agent_result is not None
+    assert t_res.agent_result.n_input_tokens == 2000  # 1200 uncached + 800 cache read
+    assert t_res.agent_result.n_output_tokens == 350
+    assert t_res.agent_result.n_cache_tokens == 800
+    assert t_res.verifier_result is not None
+    assert t_res.verifier_result.rewards == {"reward": 0.9994, "passed": 1}
+    assert t_cfg.job_id == j_res.id
+    assert j_cfg.job_name == "chtc_mvp_muse_glimmer"
+    assert j_res.n_total_trials == 1
+    assert j_res.stats.n_completed_trials == 1
+    assert j_res.stats.n_errored_trials == 0
+
+    # Verify radio_bench.analysis.collect parses the imported Harbor job cleanly.
+    discovered = discover_trial_dirs([job_dir])
+    assert len(discovered) == 1
+    rec = collect_single_trial(*discovered[0])
+    assert rec["task_name"] == "s2_e2e_synth__ra_local__11_full"
+    assert rec["base_task"] == "s2_e2e_synth"
+    assert rec["pack_id"] == "ra_local"
+    assert rec["arm"] == "11_full"
+    assert rec["suite"] == "synth"
+    assert rec["stage"] == "e2e"
+    assert rec["agent_name"] == "opencode"
+    assert rec["model_name"] == "jetstream/muse-glimmer"
+    assert rec["reward"] == pytest.approx(0.9994)
+    assert rec["passed"] == 1
+    assert rec["trace_completeness_ok"] is True
+    assert rec["mcp_calls_inspect"] == 1
+    assert rec["bash_calls"] == 1
+    assert rec["n_turns"] == 1
+    assert rec["agent_wall_sec"] == pytest.approx(585.0)
+    assert rec["verifier_wall_sec"] == pytest.approx(90.0)
+
+    # Incremental second trial with AgentTimeoutError validates ExceptionInfo + JobStats aggregation.
+    err_agent_tar = _write_tar_gz(
+        tars_dir / "agent_result_2.tar.gz",
+        {
+            "opencode.txt": "",
+            "instruction.md": "Reduce /srv/scratch/workspace/input.ms\n",
+            "task_meta.json": json.dumps(
+                {"task_id": "s2_e2e_synth__ra_local__00_none", "arm": "00_none"}
+            ),
+            "agent_meta.json": json.dumps(
+                {
+                    "started_at": "2026-12-02T17:20:00+00:00",
+                    "finished_at": "2026-12-02T17:50:00+00:00",
+                    "agent_version": "1.19.5",
+                    "model_name": "jetstream/muse-glimmer",
+                    "opencode_exit_code": 124,
+                    "timed_out": True,
+                    "exception_type": "AgentTimeoutError",
+                    "exception_message": "OpenCode execution timed out after 1800s",
+                    "exception_traceback": "AgentTimeoutError: OpenCode execution timed out after 1800s\n",
+                    "exception_occurred_at": "2026-12-02T17:50:00+00:00",
+                }
+            ),
+        },
+    )
+    summary2 = chtc_bundle.import_trial(
+        agent_tar=err_agent_tar,
+        verifier_tar=None,
+        job_dir=job_dir,
+    )
+    assert summary2["n_total_trials"] == 2
+    assert summary2["exception_type"] == "AgentTimeoutError"
+    trial2_dir = Path(summary2["trial_dir"])
+    assert (trial2_dir / "exception.txt").is_file()
+
+    t2_res = TrialResult.model_validate_json(
+        (trial2_dir / "result.json").read_text(encoding="utf-8")
+    )
+    assert t2_res.exception_info is not None
+    assert t2_res.exception_info.exception_type == "AgentTimeoutError"
+    assert t2_res.exception_info.exception_traceback.startswith("AgentTimeoutError:")
+    assert t2_res.exception_info.occurred_at is not None
+
+    j_res2 = JobResult.model_validate_json((job_dir / "result.json").read_text(encoding="utf-8"))
+    assert j_res2.id == j_res.id
+    assert j_res2.n_total_trials == 2
+    assert j_res2.stats.n_completed_trials == 2
+    assert j_res2.stats.n_errored_trials == 1
+
+
+def test_run_ep_agent_helpers_paths_config_and_error_classification(tmp_path: Path) -> None:
+    ws = Path("/srv/scratch/workspace")
+    sk = Path("/srv/scratch/home/.config/opencode/skills")
+    rewritten = run_ep_agent._rewrite_ep_paths(
+        "Use `/workspace/input.ms`, `/workspace`, and `/skills/radio` (keep /srv/scratch/workspace intact).",
+        workspace_dir=ws,
+        skills_dir=sk,
+    )
+    assert "/srv/scratch/workspace/input.ms" in rewritten
+    assert "/srv/scratch/home/.config/opencode/skills/radio" in rewritten
+    assert "/srv/scratch/srv/scratch" not in rewritten
+
+    with pytest.raises(RuntimeError, match="/tmp"):
+        run_ep_agent._assert_not_slash_tmp(Path("/tmp/bad_scratch"))
+
+    cfg_orch = run_ep_agent._build_opencode_config(
+        model_name="jetstream/muse-glimmer",
+        base_url="https://llm.jetstream-cloud.org/api/v1",
+        api_key_env="JETSTREAM_API_KEY",
+        api_format="openai_chat_completions",
+        context_window=131072,
+        max_output_tokens=32000,
+        disable_web_search=True,
+        arm="11_orchestrated",
+        mcp_ports={"ms-inspect": 30001, "ms-modify": 30002, "ms-create": 30003},
+    )
+    assert cfg_orch["default_agent"] == "orchestrate"
+    assert cfg_orch["permission"] == {"websearch": "deny", "webfetch": "deny"}
+    assert cfg_orch["provider"]["jetstream"]["options"]["apiKey"] == "{env:JETSTREAM_API_KEY}"
+    assert cfg_orch["mcp"]["ms-inspect"]["url"] == "http://127.0.0.1:30001/mcp"
+
+    # Error classification parity tests.
+    et, _, _ = run_ep_agent.classify_opencode_run(
+        None, exit_code=124, timed_out=True, timeout_sec=60
+    )
+    assert et == "AgentTimeoutError"
+
+    log_429 = tmp_path / "err429.txt"
+    log_429.write_text(
+        json.dumps(
+            {"type": "error", "error": {"data": {"statusCode": 429, "message": "Rate limit"}}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    et, _, _ = run_ep_agent.classify_opencode_run(log_429, exit_code=1, timed_out=False)
+    assert et == "ApiRateLimitError"
+
+    log_504 = tmp_path / "err504.txt"
+    log_504.write_text(
+        json.dumps(
+            {"type": "error", "error": {"data": {"statusCode": 504, "message": "Gateway timeout"}}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    et, _, _ = run_ep_agent.classify_opencode_run(log_504, exit_code=1, timed_out=False)
+    assert et == "ApiResponseStalledError"
+
+    log_epipe = tmp_path / "epipe.txt"
+    log_epipe.write_text(
+        _sample_opencode_jsonl() + "Error: EPIPE: broken pipe, write\n",
+        encoding="utf-8",
+    )
+    et, _, diag = run_ep_agent.classify_opencode_run(log_epipe, exit_code=1, timed_out=False)
+    assert et is None
+    assert diag["agent_exit_status"] == "benign_epipe"
+
+
+def test_wal_checkpoint_key_unlink_and_verifier_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SQLite WAL checkpoint truncates WAL cleanly.
+    db_path = tmp_path / "opencode.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
+    conn.execute("INSERT INTO t (val) VALUES ('hello')")
+    conn.commit()
+    conn.close()
+
+    ckpt = run_ep_agent._checkpoint_opencode_db(db_path)
+    assert ckpt["db_exists"] is True
+    assert ckpt["checkpointed"] is True
+
+    # Key file is immediately unlinked and never leaked to os.environ or out/agent_result.tar.gz
+    # even when task_bundle.tar.gz is missing and main() crashes early.
+    work_dir = tmp_path / "ep_work"
+    work_dir.mkdir()
+    key_file = work_dir / "jetstream.key"
+    secret = "sk-test-secret-never-leak-99999"
+    key_file.write_text(secret + "\n", encoding="utf-8")
+
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("_CONDOR_SCRATCH_DIR", str(work_dir))
+    monkeypatch.delenv("JETSTREAM_API_KEY", raising=False)
+    rc = run_ep_agent.main(["--task-tar", "missing_bundle.tar.gz", "--key-file", "jetstream.key"])
+    assert rc == 1
+    assert not key_file.exists()
+    assert "JETSTREAM_API_KEY" not in os.environ
+    assert (work_dir / "out" / "agent_result.tar.gz").is_file()
+    with tarfile.open(work_dir / "out" / "agent_result.tar.gz", mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.isfile():
+                fh = tf.extractfile(member)
+                assert fh is not None
+                assert secret.encode("utf-8") not in fh.read()
+
+    # Verifier helpers: locate handoff, reject /tmp, and pack verifier_result.tar.gz.
+    with pytest.raises(RuntimeError, match="/tmp"):
+        run_ep_verifier._assert_not_slash_tmp(Path("/tmp/bad"))
+    v_dir = tmp_path / "verifier_work"
+    v_dir.mkdir()
+    handoff_file = v_dir / "handoff_1392000_0.tar.zst"
+    handoff_file.write_bytes(b"placeholder")
+    assert run_ep_verifier._locate_handoff_tar(None, v_dir) == handoff_file
+
+    v_logs = v_dir / "logs"
+    v_logs.mkdir()
+    (v_logs / "reward.json").write_text('{"reward": 1.0, "passed": 1}\n', encoding="utf-8")
+    (v_logs / "metrics.json").write_text('{"stage": "e2e"}\n', encoding="utf-8")
+    (v_logs / "test-stdout.txt").write_text("ok\n", encoding="utf-8")
+    (v_logs / "test-stderr.txt").write_text("", encoding="utf-8")
+    (v_logs / "verifier_meta.json").write_text('{"verifier_exit_code": 0}\n', encoding="utf-8")
+    v_out = v_dir / "out" / "verifier_result.tar.gz"
+    run_ep_verifier._pack_verifier_result(out_tar_gz=v_out, logs_verifier_dir=v_logs)
+    with tarfile.open(v_out, mode="r:gz") as tf:
+        assert set(tf.getnames()) == {
+            "reward.json",
+            "metrics.json",
+            "test-stdout.txt",
+            "test-stderr.txt",
+            "verifier_meta.json",
+        }
+
+
+def test_chtc_bundle_cli_subcommands(tmp_path: Path) -> None:
+    task_dir = _make_compiled_task(tmp_path)
+    packed = tmp_path / "cli_packed"
+    assert chtc_bundle.main(["pack", str(task_dir), "--out-dir", str(packed)]) == 0
+    assert (packed / "task_bundle.tar.gz").is_file()
+    assert (packed / "tests_bundle.tar.gz").is_file()
+
+    agent_sub = tmp_path / "cli_agent.sub"
+    assert chtc_bundle.main(["render-agent-sub", "--out", str(agent_sub), "--cpus", "4"]) == 0
+    assert agent_sub.is_file()
+
+    verifier_sub = tmp_path / "cli_verifier.sub"
+    handoff = (
+        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/"
+        "handoff_100_0.tar.zst"
+    )
+    assert (
+        chtc_bundle.main(
+            ["render-verifier-sub", "--out", str(verifier_sub), "--handoff-osdf-url", handoff]
+        )
+        == 0
+    )
+    assert verifier_sub.is_file()
+
+
+def test_pid1_reaper_preserves_nonzero_exit_code_and_timeout(tmp_path: Path) -> None:
+    # Child exits with 42 after 0.35s (> one 0.2s select/sleep tick); reaper must return 42, not 0.
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(r_fd, True)
+    try:
+        cfg = {
+            "orig_uid": os.getuid(),
+            "orig_gid": os.getgid(),
+            "mask_dir": None,
+            "ctrl_fd": r_fd,
+            "timeout_sec": 10.0,
+            "cmd": [sys.executable, "-c", "import sys, time; time.sleep(0.35); sys.exit(42)"],
+            "cwd": str(tmp_path),
+            "use_level2_unshare": False,
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", run_ep_agent._PID1_REAPER_CODE, json.dumps(cfg)],
+            pass_fds=(r_fd,),
+            timeout=10.0,
+            check=False,
+        )
+        assert proc.returncode == 42
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    # Timeout fires cleanly and exits with 124.
+    r_fd2, w_fd2 = os.pipe()
+    os.set_inheritable(r_fd2, True)
+    try:
+        cfg_to = {
+            "orig_uid": os.getuid(),
+            "orig_gid": os.getgid(),
+            "mask_dir": None,
+            "ctrl_fd": r_fd2,
+            "timeout_sec": 0.4,
+            "cmd": [sys.executable, "-c", "import time; time.sleep(10)"],
+            "cwd": str(tmp_path),
+            "use_level2_unshare": False,
+        }
+        proc_to = subprocess.run(
+            [sys.executable, "-c", run_ep_agent._PID1_REAPER_CODE, json.dumps(cfg_to)],
+            pass_fds=(r_fd2,),
+            timeout=10.0,
+            check=False,
+        )
+        assert proc_to.returncode == 124
+    finally:
+        os.close(r_fd2)
+        os.close(w_fd2)
+
+
+def test_early_failures_still_write_outputs_and_ifreq_is_40_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing --key-file must be caught inside try: so both ws_handoff.tar.zst and out/agent_result.tar.gz exist.
+    ag_dir = tmp_path / "missing_key_work"
+    ag_dir.mkdir()
+    monkeypatch.chdir(ag_dir)
+    monkeypatch.setenv("_CONDOR_SCRATCH_DIR", str(ag_dir))
+    rc_ag = run_ep_agent.main(["--key-file", "missing.key"])
+    assert rc_ag == 1
+    assert (ag_dir / "ws_handoff.tar.zst").is_file()
+    assert (ag_dir / "out" / "agent_result.tar.gz").is_file()
+    with tarfile.open(ag_dir / "out" / "agent_result.tar.gz", mode="r:gz") as tf:
+        meta_fh = tf.extractfile("agent_meta.json")
+        assert meta_fh is not None
+        meta = json.loads(meta_fh.read().decode("utf-8"))
+        assert meta["exception_type"] == "FileNotFoundError"
+
+    # Verifier with /tmp scratch must be caught inside try: and still write out/verifier_result.tar.gz.
+    ver_dir = tmp_path / "bad_scratch_ver"
+    ver_dir.mkdir()
+    monkeypatch.chdir(ver_dir)
+    monkeypatch.setenv("_CONDOR_SCRATCH_DIR", "/tmp/bad_scratch_ver")
+    rc_ver = run_ep_verifier.main(["--handoff-tar", "missing.tar.zst"])
+    assert rc_ver == 1
+    assert (ver_dir / "out" / "verifier_result.tar.gz").is_file()
+    with tarfile.open(ver_dir / "out" / "verifier_result.tar.gz", mode="r:gz") as tf:
+        vmeta_fh = tf.extractfile("verifier_meta.json")
+        assert vmeta_fh is not None
+        vmeta = json.loads(vmeta_fh.read().decode("utf-8"))
+        assert vmeta["exception_type"] == "RuntimeError"
+
+    # Linux x86_64 struct ifreq is 40 bytes (16sH22x), not 32 bytes (16sH14x).
+    assert struct.calcsize("16sH22x") == 40
+    assert "16sH22x" in run_ep_verifier._OFFLINE_NETNS_LAUNCHER_CODE
+    assert "16sH14x" not in run_ep_verifier._OFFLINE_NETNS_LAUNCHER_CODE

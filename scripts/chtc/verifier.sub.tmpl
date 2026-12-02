@@ -1,0 +1,27 @@
+universe = container
+container_image = {{container_image}}
+
+executable = /opt/casa-venv/bin/python
+arguments = {{arguments}}
+transfer_executable = false
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files = {{transfer_input_files}}
+transfer_output_files = out
+
+output = {{stdout_file}}
+error = {{stderr_file}}
+
++DESIRED_Sites = "WISC-PATH"
+requirements = (GLIDEIN_Site == "WISC-PATH")
++JobDurationCategory = "Medium"
+
+request_cpus = {{request_cpus}}
+request_memory = {{request_memory}}
+request_disk = {{request_disk}}
+
+max_retries = 0
+periodic_release = (JobStatus == 5) && (HoldReasonCode == 13) && ((NumJobStarts ?: 0) == 0) && ((NumHolds ?: 0) < 3) && ((time() - EnteredCurrentStatus) > (60 * (NumHolds ?: 1)))
+
+queue 1
