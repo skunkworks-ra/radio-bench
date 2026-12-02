@@ -487,6 +487,7 @@ def _extract_flat_settings(doc: Mapping[str, Any]) -> dict[str, Any]:
         "engine",
         "platform",
         "osdf_root",
+        "chtc_user",
     ):
         if top_key in doc and doc[top_key] is not None and not isinstance(doc[top_key], Mapping):
             merged[top_key] = doc[top_key]
@@ -497,6 +498,28 @@ def _extract_flat_settings(doc: Mapping[str, Any]) -> dict[str, Any]:
                 if v is not None and not isinstance(v, Mapping):
                     merged[k] = v
     return merged
+
+
+def _extract_chtc_users(doc: Mapping[str, Any]) -> dict[str, Any]:
+    sec = doc.get("chtc")
+    users = sec.get("users") if isinstance(sec, Mapping) else None
+    return dict(users) if isinstance(users, Mapping) else {}
+
+
+def _resolve_osdf_root(osdf_root: Any, chtc_user: Any, users: Mapping[str, Any]) -> str | None:
+    """Explicit osdf_root wins; otherwise look up chtc_user in [chtc.users]."""
+    if osdf_root is not None and str(osdf_root).strip():
+        return str(osdf_root)
+    name = str(chtc_user or "").strip()
+    if not name:
+        return None
+    entry = users.get(name)
+    root = entry.get("osdf_root") if isinstance(entry, Mapping) else None
+    if not root:
+        raise ValueError(
+            f"Unknown chtc_user {name!r}; configured users: {', '.join(sorted(users)) or 'none'}"
+        )
+    return str(root)
 
 
 def _extract_os_runtime_settings(doc: Mapping[str, Any], host_os: str) -> dict[str, Any]:
@@ -701,9 +724,11 @@ def load_bench_config(
         "engine": (builtin_engine, 0),
         "platform": (builtin_platform, 0),
         "osdf_root": (None, 0),
+        "chtc_user": (None, 0),
     }
 
     raw_packs: dict[str, dict[str, Any]] = {}
+    chtc_users: dict[str, Any] = {}
     _merge_pack_dicts(raw_packs, _BUILTIN_PACKS)
 
     env_cfg_override = eff_env.get("RADIO_BENCH_CONFIG", "").strip()
@@ -717,6 +742,7 @@ def load_bench_config(
         for k, v in _extract_os_runtime_settings(base_doc, resolved_os).items():
             values[k] = (v, 2)
         _merge_pack_dicts(raw_packs, base_doc.get("packs"))
+        chtc_users.update(_extract_chtc_users(base_doc))
     elif env_cfg_override:
         env_toml_path = Path(_expand_user(env_cfg_override, env=eff_env))
         if not env_toml_path.is_file():
@@ -727,6 +753,7 @@ def load_bench_config(
         for k, v in _extract_os_runtime_settings(base_doc, resolved_os).items():
             values[k] = (v, 2)
         _merge_pack_dicts(raw_packs, base_doc.get("packs"))
+        chtc_users.update(_extract_chtc_users(base_doc))
     else:
         committed_toml = resolved_repo / "bench.toml"
         if committed_toml.is_file():
@@ -736,6 +763,7 @@ def load_bench_config(
             for k, v in _extract_os_runtime_settings(committed_doc, resolved_os).items():
                 values[k] = (v, 2)
             _merge_pack_dicts(raw_packs, committed_doc.get("packs"))
+            chtc_users.update(_extract_chtc_users(committed_doc))
 
         if not ignore_local_config:
             local_toml = resolved_repo / "bench.local.toml"
@@ -746,6 +774,7 @@ def load_bench_config(
                 for k, v in _extract_os_runtime_settings(local_doc, resolved_os).items():
                     values[k] = (v, 4)
                 _merge_pack_dicts(raw_packs, local_doc.get("packs"))
+                chtc_users.update(_extract_chtc_users(local_doc))
 
     env_map = {
         "work_dir": "RADIO_BENCH_WORK_DIR",
@@ -760,6 +789,7 @@ def load_bench_config(
         "engine": "RADIO_BENCH_ENGINE",
         "platform": "RADIO_BENCH_PLATFORM",
         "osdf_root": "RADIO_BENCH_OSDF_ROOT",
+        "chtc_user": "RADIO_BENCH_CHTC_USER",
     }
     for key, env_var in env_map.items():
         env_val = eff_env.get(env_var, "").strip()
@@ -900,7 +930,7 @@ def load_bench_config(
         packs=packs,
         engine=resolved_engine,
         platform=resolved_platform,
-        osdf_root=values["osdf_root"][0],
+        osdf_root=_resolve_osdf_root(values["osdf_root"][0], values["chtc_user"][0], chtc_users),
     )
 
 

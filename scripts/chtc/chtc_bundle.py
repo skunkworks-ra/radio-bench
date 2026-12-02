@@ -59,8 +59,8 @@ def resolve_osdf_root() -> str:
     root = load_bench_config().osdf_root
     if not root:
         raise ValueError(
-            "osdf_root is not set: add [chtc] osdf_root to bench.local.toml "
-            "or set RADIO_BENCH_OSDF_ROOT"
+            "osdf_root is not set: add [chtc] chtc_user to bench.local.toml "
+            "or set RADIO_BENCH_CHTC_USER / RADIO_BENCH_OSDF_ROOT"
         )
     return root
 

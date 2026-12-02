@@ -276,6 +276,20 @@ def test_osdf_root_from_config_and_unset(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(ValueError, match="must start with osdf:///"):
         chtc_bundle.resolve_osdf_root()
     monkeypatch.delenv("RADIO_BENCH_OSDF_ROOT")
+    monkeypatch.delenv("RADIO_BENCH_CHTC_USER", raising=False)
+    monkeypatch.delenv("RADIO_BENCH_CONFIG", raising=False)
+    for user, account in (
+        ("preshanth", "preshanth.jagannathan"),
+        ("krishna", "srikrishna.sekhar"),
+    ):
+        ucfg = chtc_bundle.load_bench_config(
+            env={"RADIO_BENCH_CHTC_USER": user}, ignore_local_config=True
+        )
+        assert ucfg.osdf_root == f"osdf:///path-facility/data/{account}"
+    with pytest.raises(ValueError, match="Unknown chtc_user 'nobody'"):
+        chtc_bundle.load_bench_config(
+            env={"RADIO_BENCH_CHTC_USER": "nobody"}, ignore_local_config=True
+        )
     cfg = chtc_bundle.load_bench_config(ignore_local_config=True)
     monkeypatch.setattr(chtc_bundle, "load_bench_config", lambda: cfg)
     with pytest.raises(ValueError, match="osdf_root is not set"):
