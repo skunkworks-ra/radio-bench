@@ -101,7 +101,7 @@ def test_fresh_clone_repo_relative_defaults_and_missing_toml_fallback(tmp_path: 
     assert cfg.docker_host == "unix:///run/user/4242/podman/podman.sock"
     assert cfg.container_tmpdir == (fake_repo / ".work" / "podman_tmp").resolve()
     assert cfg.default_pack == "ra_00a11ea"
-    assert set(cfg.packs) == {"ra_00a11ea", "ra_rescue"}
+    assert set(cfg.packs) == {"ra_00a11ea", "ra_7bbee6c", "ra_rescue"}
     # Side-effect-free load: zero directories created on disk.
     assert not (fake_repo / ".work").exists()
     assert not (fake_repo / "data").exists()

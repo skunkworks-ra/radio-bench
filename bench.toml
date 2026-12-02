@@ -43,3 +43,10 @@ analyst_src = "../radio-analyst-rescue"
 analyst_ref = "HEAD"
 sidecar_image = "localhost/radio-bench-mcp-sidecar:ra_rescue"
 mcp_ports = { ms-inspect = 8000, ms-modify = 8001, ms-create = 8002 }
+
+[packs.ra_7bbee6c]
+description = "radio-analyst orchestrator-opt (7bbee6c)"
+analyst_src = "https://github.com/skunkworks-ra/radio-analyst.git"
+analyst_ref = "7bbee6c"
+sidecar_image = "localhost/radio-bench-mcp-sidecar:7bbee6c"
+mcp_ports = { ms-inspect = 8000, ms-modify = 8001, ms-create = 8002 }
