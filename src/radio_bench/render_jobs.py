@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -589,6 +590,43 @@ def render_all_presets(
             host_os=host_os,
         )
     return written
+
+
+def move_aside_job_dir(job_yaml: Path) -> Path | None:
+    """Rename an existing <jobs_dir>/<job_name> so Harbor cannot resume stale trials into it."""
+    job = yaml.safe_load(Path(job_yaml).read_text(encoding="utf-8"))
+    job_dir = Path(job["jobs_dir"]) / job["job_name"]
+    if not job_dir.exists():
+        return None
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    dest = job_dir.with_name(f"{job_dir.name}_prev_{stamp}")
+    job_dir.rename(dest)
+    print(f"moved old job dir aside: {job_dir} -> {dest}")
+    return dest
+
+
+def oracle_gate(job_yaml: Path) -> int:
+    """Return 0 only if the job has trials and every trial's reward.json has passed=1, reward=1.0."""
+    job = yaml.safe_load(Path(job_yaml).read_text(encoding="utf-8"))
+    job_dir = Path(job["jobs_dir"]) / job["job_name"]
+    trials = sorted(p for p in job_dir.glob("*/config.json")) if job_dir.is_dir() else []
+    failed: list[str] = []
+    for cfg_path in trials:
+        reward_path = cfg_path.parent / "verifier" / "reward.json"
+        try:
+            reward = json.loads(reward_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            failed.append(f"{cfg_path.parent.name}: no readable verifier/reward.json")
+            continue
+        if reward.get("passed") != 1 or reward.get("reward") != 1.0:
+            failed.append(
+                f"{cfg_path.parent.name}: reward={reward.get('reward')} "
+                f"passed={reward.get('passed')}"
+            )
+    print(f"oracle gate {job['job_name']}: passed={len(trials) - len(failed)}/{len(trials)}")
+    for line in failed:
+        print(f"  FAIL {line}")
+    return 0 if trials and not failed else 1
 
 
 def _split_csv(raw: str | None) -> list[str]:

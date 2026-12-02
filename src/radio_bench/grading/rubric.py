@@ -1091,6 +1091,12 @@ def _evaluate_leaf(
                 score = 1.0 if abs(x - limit) <= 1e-9 else 0.0
             else:
                 raise ValueError(f"Unsupported threshold_gate op: {op!r}")
+        elif (
+            bool(p.get("pass_if_not_applicable", False))
+            and rec is not None
+            and rec.status == "not_applicable"
+        ):
+            score = 1.0
 
     score = min(1.0, max(0.0, float(score)))
     if leaf.id:
@@ -1473,7 +1479,7 @@ _STAGE_CLAIM_PREFIXES: dict[str, tuple[str, ...]] = {
     "image_cont": ("image.",),
     "calibrate": ("cal.",),
     "precal": ("precal.",),
-    "polcal": ("polcal.",),
+    "polcal": ("polcal.", "pol."),
     "postcal": ("postcal.",),
     "selfcal": ("selfcal.",),
     "image_cube": ("cube.",),

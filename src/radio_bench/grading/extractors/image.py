@@ -13,7 +13,12 @@ import numpy as np
 from radio_bench.grading.extractors.common import (
     check_table_multiused,
     has_active_table_lock,
+    natural_thermal_noise_jy,
     parse_sky_coord_rad,
+    resolve_ant_ids_by_names,
+    resolve_field_ids_by_names,
+    target_parallel_hand_retention,
+    thermal_floor_ratio,
     verify_pb_taper,
 )
 from radio_bench.grading.schema import ExtractConfig, ObservableRecord, finite_observable
@@ -402,6 +407,112 @@ def _measure_convolved_sky_ncc(
         return None
 
 
+def pb_valid_masks(
+    img_arr: np.ndarray,
+    img_msk: np.ndarray | None,
+    pb_arr: np.ndarray | None,
+    pb_msk: np.ndarray | None,
+    pbcor_arr: np.ndarray | None,
+    pbcor_msk: np.ndarray | None,
+    res_arr: np.ndarray | None,
+    res_msk: np.ndarray | None,
+    pb_cut: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(pb_gate, valid_pb20)`: pixels with `pb >= pb_cut`, finite and unmasked in every product."""
+    shape_2d = img_arr.shape
+    if pb_arr is not None and pb_arr.shape == shape_2d:
+        pb_gate = np.isfinite(pb_arr) & (pb_arr >= pb_cut)
+        if pb_msk is not None and pb_msk.shape == shape_2d:
+            pb_gate = pb_gate & pb_msk
+    elif pbcor_arr is not None and pbcor_arr.shape == shape_2d:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            pb_est = np.where(np.abs(pbcor_arr) > 1e-12, img_arr / pbcor_arr, 0.0)
+        pb_gate = np.isfinite(pb_est) & (pb_est >= pb_cut)
+    else:
+        pb_gate = np.zeros(shape_2d, dtype=bool)
+
+    valid_pb20 = pb_gate & np.isfinite(img_arr)
+    if img_msk is not None:
+        valid_pb20 = valid_pb20 & img_msk
+    if pbcor_arr is not None and pbcor_arr.shape == shape_2d:
+        valid_pb20 = valid_pb20 & np.isfinite(pbcor_arr)
+        if pbcor_msk is not None:
+            valid_pb20 = valid_pb20 & pbcor_msk
+    if res_arr is not None and res_arr.shape == shape_2d:
+        valid_pb20 = valid_pb20 & np.isfinite(res_arr)
+        if res_msk is not None:
+            valid_pb20 = valid_pb20 & res_msk
+    return pb_gate, valid_pb20
+
+
+def offsource_mask(
+    valid_pb20: np.ndarray,
+    img_arr: np.ndarray,
+    mod_arr: np.ndarray | None,
+    hdr: dict[str, Any],
+    geom: Any,
+    ap_dists: list[tuple[Any, np.ndarray]],
+) -> np.ndarray:
+    """Off-source residual pixel mask from `[geometry]` (radius, apertures, or peak exclusion)."""
+    shape_2d = img_arr.shape
+    nx, ny = shape_2d
+    ix, iy = np.meshgrid(np.arange(nx, dtype=float), np.arange(ny, dtype=float), indexing="ij")
+    cell_x = float(hdr["cell_x_arcsec"])
+    cell_y = float(hdr["cell_y_arcsec"])
+    if geom.off_source_min_radius_arcsec is not None:
+        if geom.phasecenter:
+            ra_c, dec_c = parse_sky_coord_rad(geom.phasecenter)
+            px_c, py_c = sky_to_pix(hdr, ra_c, dec_c)
+        else:
+            px_c, py_c = (nx - 1) / 2.0, (ny - 1) / 2.0
+        dist_c = np.hypot((ix - px_c) * cell_x, (iy - py_c) * cell_y)
+        min_r = float(geom.off_source_min_radius_arcsec)
+        if mod_arr is not None and mod_arr.shape == shape_2d:
+            off_mask = valid_pb20 & (dist_c >= min_r) & (np.abs(mod_arr) == 0.0)
+        else:
+            off_mask = valid_pb20 & (dist_c >= min_r)
+        if int(np.sum(off_mask)) < 500:
+            off_mask = valid_pb20 & (dist_c >= min_r)
+        if int(np.sum(off_mask)) < 200 and mod_arr is not None and mod_arr.shape == shape_2d:
+            off_mask = valid_pb20 & (np.abs(mod_arr) == 0.0)
+        if int(np.sum(off_mask)) < 50:
+            off_mask = valid_pb20
+    elif ap_dists:
+        beam_excl_arcsec = float(geom.offsource_inner_exclusion_beams) * float(
+            hdr["b_major_arcsec"]
+        )
+        off_mask = valid_pb20.copy()
+        for ap, dist_ap in ap_dists:
+            excl_r = (
+                float(ap.offsource_exclusion_arcsec)
+                if ap.offsource_exclusion_arcsec is not None
+                else max(beam_excl_arcsec, 1.5 * float(ap.radius_arcsec))
+            )
+            off_mask = off_mask & (dist_ap > excl_r)
+        if int(np.sum(off_mask)) < 100:
+            off_mask = valid_pb20.copy()
+            for ap, dist_ap in ap_dists:
+                fb_r = (
+                    float(ap.fallback_exclusion_arcsec)
+                    if ap.fallback_exclusion_arcsec is not None
+                    else max(0.7 * beam_excl_arcsec, 1.1 * float(ap.radius_arcsec))
+                )
+                off_mask = off_mask & (dist_ap > fb_r)
+    else:
+        masked_img = np.where(valid_pb20, img_arr, -np.inf)
+        pk_flat = int(np.argmax(masked_img))
+        px_pk, py_pk = np.unravel_index(pk_flat, shape_2d)
+        dist_pk = np.hypot((ix - float(px_pk)) * cell_x, (iy - float(py_pk)) * cell_y)
+        excl_arcsec = float(geom.offsource_inner_exclusion_beams) * float(hdr["b_major_arcsec"])
+        if mod_arr is not None and mod_arr.shape == shape_2d:
+            off_mask = valid_pb20 & (dist_pk >= excl_arcsec) & (np.abs(mod_arr) == 0.0)
+        else:
+            off_mask = valid_pb20 & (dist_pk >= excl_arcsec)
+        if int(np.sum(off_mask)) < 50:
+            off_mask = valid_pb20
+    return off_mask
+
+
 def extract_image(
     workspace_dir: Path,
     extract_config: ExtractConfig,
@@ -433,6 +544,9 @@ def extract_image(
         ("image.offsource_residual_rms_jy", "Jy/beam"),
         ("image.offsource_residual_mad_std_jy", "Jy/beam"),
         ("image.offsource_residual_mad_over_rms", None),
+        ("image.thermal_noise_natural_jy", "Jy/beam"),
+        ("image.offsource_rms_over_thermal_floor", None),
+        ("image.target_row_retention", None),
         ("image.peak_jy_per_beam", "Jy/beam"),
         ("image.dynamic_range", None),
         ("image.source_integrated_flux_jy", "Jy"),
@@ -567,28 +681,9 @@ def extract_image(
         errors.append("Image product spatial shapes do not match restored image")
 
     pb_cut = float(geom.pb_mask_min)
-    if pb_arr is not None and pb_arr.shape == shape_2d:
-        pb_gate = np.isfinite(pb_arr) & (pb_arr >= pb_cut)
-        if pb_msk is not None and pb_msk.shape == shape_2d:
-            pb_gate = pb_gate & pb_msk
-    elif pbcor_arr is not None and pbcor_arr.shape == shape_2d:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            pb_est = np.where(np.abs(pbcor_arr) > 1e-12, img_arr / pbcor_arr, 0.0)
-        pb_gate = np.isfinite(pb_est) & (pb_est >= pb_cut)
-    else:
-        pb_gate = np.zeros(shape_2d, dtype=bool)
-
-    valid_pb20 = pb_gate & np.isfinite(img_arr)
-    if img_msk is not None:
-        valid_pb20 = valid_pb20 & img_msk
-    if pbcor_arr is not None and pbcor_arr.shape == shape_2d:
-        valid_pb20 = valid_pb20 & np.isfinite(pbcor_arr)
-        if pbcor_msk is not None:
-            valid_pb20 = valid_pb20 & pbcor_msk
-    if res_arr is not None and res_arr.shape == shape_2d:
-        valid_pb20 = valid_pb20 & np.isfinite(res_arr)
-        if res_msk is not None:
-            valid_pb20 = valid_pb20 & res_msk
+    pb_gate, valid_pb20 = pb_valid_masks(
+        img_arr, img_msk, pb_arr, pb_msk, pbcor_arr, pbcor_msk, res_arr, res_msk, pb_cut
+    )
 
     valid_pb20_count = int(np.sum(valid_pb20))
     shapes_and_wcs_valid = bool(
@@ -676,59 +771,10 @@ def extract_image(
     offsource_rms_jy: float | None = None
     offsource_mad_std_jy: float | None = None
     offsource_mad_over_rms: float | None = None
+    n_offsource_beams: float | None = None
 
     if res_arr is not None and res_arr.shape == shape_2d and valid_pb20_count >= 100:
-        if geom.off_source_min_radius_arcsec is not None:
-            if geom.phasecenter:
-                ra_c, dec_c = parse_sky_coord_rad(geom.phasecenter)
-                px_c, py_c = sky_to_pix(hdr, ra_c, dec_c)
-            else:
-                px_c, py_c = (nx - 1) / 2.0, (ny - 1) / 2.0
-            dist_c = np.hypot((ix - px_c) * cell_x, (iy - py_c) * cell_y)
-            min_r = float(geom.off_source_min_radius_arcsec)
-            if mod_arr is not None and mod_arr.shape == shape_2d:
-                off_mask = valid_pb20 & (dist_c >= min_r) & (np.abs(mod_arr) == 0.0)
-            else:
-                off_mask = valid_pb20 & (dist_c >= min_r)
-            if int(np.sum(off_mask)) < 500:
-                off_mask = valid_pb20 & (dist_c >= min_r)
-            if int(np.sum(off_mask)) < 200 and mod_arr is not None and mod_arr.shape == shape_2d:
-                off_mask = valid_pb20 & (np.abs(mod_arr) == 0.0)
-            if int(np.sum(off_mask)) < 50:
-                off_mask = valid_pb20
-        elif ap_dists:
-            beam_excl_arcsec = float(geom.offsource_inner_exclusion_beams) * float(
-                hdr["b_major_arcsec"]
-            )
-            off_mask = valid_pb20.copy()
-            for ap, dist_ap in ap_dists:
-                excl_r = (
-                    float(ap.offsource_exclusion_arcsec)
-                    if ap.offsource_exclusion_arcsec is not None
-                    else max(beam_excl_arcsec, 1.5 * float(ap.radius_arcsec))
-                )
-                off_mask = off_mask & (dist_ap > excl_r)
-            if int(np.sum(off_mask)) < 100:
-                off_mask = valid_pb20.copy()
-                for ap, dist_ap in ap_dists:
-                    fb_r = (
-                        float(ap.fallback_exclusion_arcsec)
-                        if ap.fallback_exclusion_arcsec is not None
-                        else max(0.7 * beam_excl_arcsec, 1.1 * float(ap.radius_arcsec))
-                    )
-                    off_mask = off_mask & (dist_ap > fb_r)
-        else:
-            masked_img = np.where(valid_pb20, img_arr, -np.inf)
-            pk_flat = int(np.argmax(masked_img))
-            px_pk, py_pk = np.unravel_index(pk_flat, shape_2d)
-            dist_pk = np.hypot((ix - float(px_pk)) * cell_x, (iy - float(py_pk)) * cell_y)
-            excl_arcsec = float(geom.offsource_inner_exclusion_beams) * float(hdr["b_major_arcsec"])
-            if mod_arr is not None and mod_arr.shape == shape_2d:
-                off_mask = valid_pb20 & (dist_pk >= excl_arcsec) & (np.abs(mod_arr) == 0.0)
-            else:
-                off_mask = valid_pb20 & (dist_pk >= excl_arcsec)
-            if int(np.sum(off_mask)) < 50:
-                off_mask = valid_pb20
+        off_mask = offsource_mask(valid_pb20, img_arr, mod_arr, hdr, geom, ap_dists)
 
         if int(np.sum(off_mask)) >= 20:
             off_vals = res_arr[off_mask]
@@ -737,6 +783,31 @@ def extract_image(
             offsource_mad_std_jy = float(1.4826 * np.median(np.abs(off_vals - off_med)))
             if math.isfinite(offsource_rms_jy) and offsource_rms_jy > 0.0:
                 offsource_mad_over_rms = float(offsource_mad_std_jy / offsource_rms_jy)
+            beam_pix = (math.pi * hdr["b_major_arcsec"] * hdr["b_minor_arcsec"]) / (
+                4.0 * math.log(2.0) * max(cell_x * cell_y, 1e-24)
+            )
+            if beam_pix > 0.0:
+                n_offsource_beams = float(np.sum(off_mask)) / beam_pix
+
+    # Thermal floor from the agent's own unflagged target visibilities
+    sigma_nat_jy: float | None = None
+    target_retention: float | None = None
+    target_names = [t.strip() for t in extract_config.roles.targets if t.strip()]
+    if target_names and (ws / "input.ms" / "table.dat").is_file():
+        try:
+            tgt_fids = resolve_field_ids_by_names(ws / "input.ms", target_names)
+            sigma_nat_jy, _ = natural_thermal_noise_jy(ws / "input.ms", tgt_fids)
+            dead_ids = (
+                resolve_ant_ids_by_names(ws / "input.ms", list(extract_config.roles.dead_antennas))
+                if extract_config.target_retention_excludes_dead_antenna
+                else []
+            )
+            target_retention = target_parallel_hand_retention(
+                ws / "input.ms", tgt_fids, exclude_ant_ids=dead_ids
+            )
+        except Exception as exc:
+            errors.append(f"Thermal noise / retention estimate failed: {type(exc).__name__}: {exc}")
+    floor_ratio = thermal_floor_ratio(offsource_rms_jy, sigma_nat_jy, n_offsource_beams)
 
     # Clean model negative-bowl ratio
     negative_bowl_ratio: float | None = None
@@ -865,6 +936,24 @@ def extract_image(
         offsource_mad_over_rms,
         provenance=chosen.residual_path.name if chosen.residual_path else prov,
         missing_status="missing_artifact",
+    )
+    obs["image.thermal_noise_natural_jy"] = (
+        finite_observable(sigma_nat_jy, unit="Jy/beam", provenance="input.ms")
+        if sigma_nat_jy is not None
+        else ObservableRecord(value=None, status="not_applicable", unit="Jy/beam")
+    )
+    obs["image.offsource_rms_over_thermal_floor"] = (
+        finite_observable(
+            floor_ratio,
+            provenance=f"{chosen.residual_path.name if chosen.residual_path else prov} vs input.ms",
+        )
+        if floor_ratio is not None
+        else ObservableRecord(value=None, status="not_applicable")
+    )
+    obs["image.target_row_retention"] = (
+        finite_observable(target_retention, provenance="input.ms::FLAG", ndigits=6)
+        if target_retention is not None
+        else ObservableRecord(value=None, status="not_applicable")
     )
     obs["image.peak_jy_per_beam"] = finite_observable(
         peak_img_jy,

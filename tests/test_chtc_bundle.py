@@ -12,6 +12,7 @@ import sys
 import tarfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
@@ -642,6 +643,7 @@ def test_run_ep_agent_helpers_paths_config_and_error_classification(tmp_path: Pa
     assert diag["agent_exit_status"] == "benign_epipe"
 
 
+@mock.patch.dict(os.environ)  # run_ep_agent.main writes HOME, CASASITECONFIG etc.
 def test_wal_checkpoint_key_unlink_and_verifier_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

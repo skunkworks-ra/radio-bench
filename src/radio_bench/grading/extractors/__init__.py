@@ -18,7 +18,10 @@ from radio_bench.grading.extractors.common import (
 )
 from radio_bench.grading.extractors.image import discover_image_sets, extract_image
 from radio_bench.grading.extractors.inspect import extract_inspect
+from radio_bench.grading.extractors.polcal import POLCAL_OBSERVABLE_KEYS, extract_polcal
+from radio_bench.grading.extractors.postcal import POSTCAL_OBSERVABLE_KEYS, extract_postcal
 from radio_bench.grading.extractors.precal import extract_precal
+from radio_bench.grading.extractors.selfcal import SELFCAL_OBSERVABLE_KEYS, extract_selfcal
 from radio_bench.grading.schema import ExtractConfig, ObservableRecord, StageOutputManifest
 
 
@@ -140,6 +143,40 @@ def extract_workspace(
         except Exception as exc:
             errors.append(f"Extractor 'calibrate' crashed ({type(exc).__name__}): {exc}")
 
+    if "postcal" in stage_set:
+        try:
+            s_obs, s_err = extract_postcal(
+                ws, extract_config, ref_arrays_dir, table_locked=table_locked
+            )
+            obs.update(s_obs)
+            errors.extend(s_err)
+        except Exception as exc:
+            errors.append(f"Extractor 'postcal' crashed ({type(exc).__name__}): {exc}")
+
+    if "polcal" in stage_set:
+        try:
+            s_obs, s_err = extract_polcal(
+                ws,
+                extract_config,
+                ref_arrays_dir,
+                scratch_root=scratch_root,
+                table_locked=table_locked,
+            )
+            obs.update(s_obs)
+            errors.extend(s_err)
+        except Exception as exc:
+            errors.append(f"Extractor 'polcal' crashed ({type(exc).__name__}): {exc}")
+
+    if "selfcal" in stage_set:
+        try:
+            s_obs, s_err = extract_selfcal(
+                ws, extract_config, ref_arrays_dir, table_locked=table_locked
+            )
+            obs.update(s_obs)
+            errors.extend(s_err)
+        except Exception as exc:
+            errors.append(f"Extractor 'selfcal' crashed ({type(exc).__name__}): {exc}")
+
     if "image" in stage_set:
         try:
             s_obs, s_err = extract_image(
@@ -160,6 +197,9 @@ def extract_workspace(
 
 
 __all__ = [
+    "POLCAL_OBSERVABLE_KEYS",
+    "POSTCAL_OBSERVABLE_KEYS",
+    "SELFCAL_OBSERVABLE_KEYS",
     "WorkspaceExtractionResult",
     "compute_raw_data_blake2b",
     "discover_caltables_by_viscal",
@@ -168,7 +208,10 @@ __all__ = [
     "extract_calibrate",
     "extract_image",
     "extract_inspect",
+    "extract_polcal",
+    "extract_postcal",
     "extract_precal",
+    "extract_selfcal",
     "extract_workspace",
     "has_active_table_lock",
     "parse_stage_manifest",
