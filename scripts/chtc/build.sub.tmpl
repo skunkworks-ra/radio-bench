@@ -1,0 +1,25 @@
+universe = vanilla
+executable = build_containers.sh
+arguments = {{arguments}}
+
+should_transfer_files = YES
+when_to_transfer_output = ON_SUCCESS
+transfer_input_files = casa-base.def, agent-base.def, agent-mcp.def, verifier.def
+transfer_output_files = agent-base.sif, agent-mcp.sif, verifier.sif
+transfer_output_remaps = "agent-base.sif={{agent_base_url}};agent-mcp.sif={{agent_mcp_url}};verifier.sif={{verifier_url}}"
+
+output = build.out
+error = build.err
+
++DESIRED_Sites = "WISC-PATH"
+requirements = (GLIDEIN_Site == "WISC-PATH")
++JobDurationCategory = "Medium"
+
+request_cpus = 8
+request_memory = 16 GB
+request_disk = 30 GB
+
+max_retries = 0
+periodic_release = (JobStatus == 5) && (HoldReasonCode == 13) && ((NumJobStarts ?: 0) == 0) && ((NumHolds ?: 0) < 3) && ((time() - EnteredCurrentStatus) > (60 * (NumHolds ?: 1)))
+
+queue 1

@@ -1,0 +1,28 @@
+# rb-verifier-<radio-bench commit>.sif: grading code only, no OpenCode, no radio-analyst.
+Bootstrap: localimage
+From: casa-base.sif
+
+%arguments
+    BENCH_FULL_SHA=unset
+
+%post
+    set -e
+    # Exact package list of localhost/radio-bench-verifier:latest
+    uv pip install --no-cache --no-deps --python /opt/casa-venv/bin/python \
+        anyio==4.16.0 h11==0.16.0 httpcore==1.0.9 httpx==0.28.1 idna==3.20 \
+        tomli-w==1.2.0
+    mkdir -p /opt/radio-bench /var/tmp/rb-src
+    curl -LsSf "https://github.com/skunkworks-ra/radio-bench/archive/{{ BENCH_FULL_SHA }}.tar.gz" | tar -xz --strip-components=1 -C /var/tmp/rb-src
+    cd /var/tmp/rb-src
+    cp -r pyproject.toml README.md bench.toml suites src /opt/radio-bench/
+    mkdir /opt/radio-bench/configs
+    cp configs/models.toml /opt/radio-bench/configs/
+    cd /var/tmp
+    rm -rf /var/tmp/rb-src
+    uv pip install --no-cache --no-deps --python /opt/casa-venv/bin/python /opt/radio-bench
+    chmod -R a+rX /opt/casa-venv /opt/radio-bench
+    test ! -e /usr/local/bin/opencode
+    CASASITECONFIG=/etc/casa/config.py /opt/casa-venv/bin/python -c "import importlib.util as u, radio_bench.grading.runner; assert all(u.find_spec(m) is None for m in ('ms_inspect', 'ms_modify', 'ms_create', 'casa_tasks'))"
+
+%environment
+    export RADIO_BENCH_REPO_ROOT=/opt/radio-bench

@@ -41,12 +41,23 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.utils.trajectory_utils import format_trajectory_json, load_model_usage_from_trajectory
 
 from radio_bench.analysis._trace import extract_agent_runtime_diagnostics
-from radio_bench.config import load_bench_config, load_models_config
+from radio_bench.config import load_bench_config, load_models_config, materialize_pack_source
 from radio_bench.render_jobs import OPENCODE_IMPORT_PATH, _build_single_agent_dict
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 AGENT_SUB_TMPL = SCRIPTS_DIR / "agent.sub.tmpl"
 VERIFIER_SUB_TMPL = SCRIPTS_DIR / "verifier.sub.tmpl"
+REPO_DIR = SCRIPTS_DIR.parents[1]
+BUILD_PATHS = (
+    "src",
+    "suites",
+    "configs",
+    "images",
+    "scripts",
+    "bench.toml",
+    "pyproject.toml",
+    "README.md",
+)
 
 DEFAULT_MODEL = "jetstream/muse-glimmer"
 DEFAULT_BASE_URL = "https://llm.jetstream-cloud.org/api/v1"
@@ -71,21 +82,48 @@ def default_container_image(name: str) -> str:
     return f"{resolve_osdf_root()}/containers/radio-bench/{name}"
 
 
+def _git(*args: str) -> str:
+    out = subprocess.run(
+        ["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True, check=True
+    )
+    return out.stdout.strip()
+
+
+def bench_sha() -> str:
+    return _git("rev-parse", "--short=7", "HEAD")
+
+
 def agent_image_name(task: dict[str, Any]) -> str:
     stem = "rb-agent-mcp" if task["arm"] in TOOL_ARMS else "rb-agent-base"
-    return f"{stem}-{task['analyst_sha']}.sif"
+    return f"{stem}-{task['analyst_sha']}-{bench_sha()}.sif"
 
 
 def verifier_image_name() -> str:
-    """Verifier containers are named by radio-bench commit."""
-    repo = Path(__file__).resolve().parents[2]
-    out = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--short=7", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=True,
+    return f"rb-verifier-{bench_sha()}.sif"
+
+
+def render_build_sub(pack_id: str, out_path: Path | None = None) -> str:
+    """Render the container build job for a pack and the current, pushed radio-bench commit."""
+    dirty = _git("status", "--porcelain", "--", *BUILD_PATHS)
+    if dirty:
+        raise ValueError(f"Uncommitted changes; commit before building:\n{dirty}")
+    if not _git("branch", "-r", "--contains", "HEAD"):
+        raise ValueError("HEAD is not on GitHub; push before building")
+    cfg = load_bench_config()
+    _, full, short = materialize_pack_source(cfg.get_pack(pack_id), cfg.work_dir)
+    bench = bench_sha()
+    rendered = _render_template(
+        SCRIPTS_DIR / "build.sub.tmpl",
+        {
+            "arguments": f"{full} {short} {_git('rev-parse', 'HEAD')} {pack_id}",
+            "agent_base_url": default_container_image(f"rb-agent-base-{short}-{bench}.sif"),
+            "agent_mcp_url": default_container_image(f"rb-agent-mcp-{short}-{bench}.sif"),
+            "verifier_url": default_container_image(f"rb-verifier-{bench}.sif"),
+        },
     )
-    return f"rb-verifier-{out.stdout.strip()}.sif"
+    if out_path is not None:
+        _atomic_write_text(out_path, rendered)
+    return rendered
 
 
 def read_task_settings(task_dir: Path) -> dict[str, Any]:
@@ -106,10 +144,11 @@ def read_task_settings(task_dir: Path) -> dict[str, Any]:
 
 
 def check_agent_image(container_image: str, task: dict[str, Any]) -> None:
+    """The radio-analyst version must match; an older radio-bench build may be named by hand."""
     got = Path(urllib.parse.urlsplit(container_image).path).name
-    want = agent_image_name(task)
-    if got != want:
-        raise ValueError(f"Container {got!r} does not match task (expected {want!r})")
+    prefix = agent_image_name(task).rsplit("-", 1)[0]
+    if not re.fullmatch(re.escape(prefix) + r"-[0-9a-f]{7}\.sif", got):
+        raise ValueError(f"Container {got!r} does not match task (expected {prefix}-<commit>.sif)")
 
 
 def read_model_settings(name: str) -> dict[str, Any]:
@@ -972,6 +1011,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exclude environment/data/ from task_bundle.tar.gz (when staging large MS on OSDF).",
     )
 
+    p_build = sub.add_parser("render-build-sub", help="Render the container build job.")
+    p_build.add_argument("--pack", type=str, required=True)
+    p_build.add_argument("--out", type=Path, default=None)
+
     p_agent = sub.add_parser("render-agent-sub", help="Render HTCondor Job 1 (Agent) submit file.")
     p_agent.add_argument("--out", type=Path, default=None)
     p_agent.add_argument(
@@ -1037,6 +1080,10 @@ def main(argv: list[str] | None = None) -> int:
             exclude_data=bool(args.exclude_data),
         )
         print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "render-build-sub":
+        print(render_build_sub(args.pack, args.out), end="")
         return 0
 
     if args.command == "render-agent-sub":

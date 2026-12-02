@@ -1,0 +1,28 @@
+# rb-agent-base-<radio-analyst commit>.sif: OpenCode and run-step.sh, no tools, no grading code.
+Bootstrap: localimage
+From: casa-base.sif
+
+%arguments
+    ANALYST_FULL_SHA=unset
+    ANALYST_SHA=unset
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends unzip nodejs npm
+    rm -rf /var/lib/apt/lists/*
+    mkdir -p /opt/radio-tools/scripts/plugin /opt/agent-tools
+    curl -LsSf "https://raw.githubusercontent.com/skunkworks-ra/radio-analyst/{{ ANALYST_FULL_SHA }}/scripts/plugin/run-step.sh" -o /usr/local/bin/run-step.sh
+    cp /usr/local/bin/run-step.sh /opt/radio-tools/scripts/plugin/run-step.sh
+    chmod 0755 /usr/local/bin/run-step.sh /opt/radio-tools/scripts/plugin/run-step.sh
+    curl -fsSL https://opencode.ai/install -o /opt/agent-tools/install.sh
+    HOME=/opt/agent-tools OPENCODE_INSTALL_DIR=/opt/agent-tools/.opencode/bin bash /opt/agent-tools/install.sh --version 1.19.5
+    rm /opt/agent-tools/install.sh
+    ln -sfn /opt/agent-tools/.opencode/bin/opencode /usr/local/bin/opencode
+    chmod -R a+rX /opt/agent-tools /opt/radio-tools
+    test "$(/usr/local/bin/opencode --version | tail -1)" = 1.19.5
+    /opt/casa-venv/bin/python -c "import importlib.util as u; assert all(u.find_spec(m) is None for m in ('ms_inspect', 'ms_modify', 'ms_create', 'casa_tasks', 'radio_bench'))"
+
+%environment
+    export RADIO_ANALYST_SHA={{ ANALYST_SHA }}

@@ -216,7 +216,7 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain -- "${BUILD_PATHS[@]}")" ]; th
     exit 1
 fi
 BENCH_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
-ANALYST_TAG="${RADIO_ANALYST_SHA:-none}"
+ANALYST_TAG="${RADIO_ANALYST_SHA:-none}-${BENCH_SHA}"
 
 STAGE_ROOT=""
 cleanup() {
@@ -229,8 +229,8 @@ trap cleanup EXIT
 STAGE_ROOT="$(mktemp -d "$CONTAINER_TMPDIR/ep_sif_stage.XXXXXX")"
 
 CASA_BASE_IMG="localhost/radio-bench-ep-casa-base:${BENCH_SHA}"
-AGENT_BASE_IMG="localhost/radio-bench-ep-agent-base:${ANALYST_TAG}-${BENCH_SHA}"
-AGENT_MCP_IMG="localhost/radio-bench-ep-agent-mcp:${ANALYST_TAG}-${BENCH_SHA}"
+AGENT_BASE_IMG="localhost/radio-bench-ep-agent-base:${ANALYST_TAG}"
+AGENT_MCP_IMG="localhost/radio-bench-ep-agent-mcp:${ANALYST_TAG}"
 VERIFIER_IMG="localhost/radio-bench-ep-verifier:${BENCH_SHA}"
 
 image_exists() {

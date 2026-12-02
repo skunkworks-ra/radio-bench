@@ -816,7 +816,7 @@ def test_job_files_use_task_and_model_settings(
     base = ["render-agent-sub", "--task-dir", str(task_dir), "--model"]
     assert chtc_bundle.main([*base, "muse-glimmer"]) == 0
     sub = capsys.readouterr().out
-    assert "rb-agent-mcp-abc1234.sif" in sub
+    assert f"rb-agent-mcp-abc1234-{chtc_bundle.bench_sha()}.sif" in sub
     assert "request_cpus = 8" in sub and "request_memory = 12288 MB" in sub
     assert "--timeout-sec 3600.0" in sub
     assert "--context-window 516096" in sub and "--max-output-tokens 8192" in sub
@@ -832,11 +832,80 @@ def test_job_files_use_task_and_model_settings(
         chtc_bundle.main([*base, "no-such-model"])
     with pytest.raises(ValueError, match="does not match task"):
         chtc_bundle.main(
-            [*base, "muse-glimmer", "--container-image", "osdf:///x/rb-agent-mcp-ffff999.sif"]
+            [
+                *base,
+                "muse-glimmer",
+                "--container-image",
+                "osdf:///x/rb-agent-mcp-ffff999-1234567.sif",
+            ]
         )
     toml.write_text(toml.read_text().replace("11_full", "00_none"), encoding="utf-8")
     task = chtc_bundle.read_task_settings(task_dir)
-    assert chtc_bundle.agent_image_name(task) == "rb-agent-base-abc1234.sif"
+    assert chtc_bundle.agent_image_name(task).startswith("rb-agent-base-abc1234-")
+    chtc_bundle.check_agent_image("osdf:///x/rb-agent-base-abc1234-1234567.sif", task)
+
+
+@pytest.mark.parametrize("fail_at", ["", "casa-base", "agent-mcp", "verifier"])
+def test_build_script_publishes_all_or_nothing(tmp_path: Path, fail_at: str) -> None:
+    fake = tmp_path / "bin" / "apptainer"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/bin/bash\n"
+        "def=${!#}; sif=${@: -2:1}; stem=${def%.def}\n"
+        'from=$(sed -n "s/^From: //p" "$def")\n'
+        "case $from in *.sif) [ -f $from ] || exit 3;; esac\n"
+        'echo "$@" >> ../calls.txt\n'
+        "echo partial > $sif\n"
+        f"[ $stem = '{fail_at}' ] && {{ echo BOOM; exit 1; }}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    job = tmp_path / "job"
+    job.mkdir()
+    for d in (REPO_ROOT / "images" / "apptainer").glob("*.def"):
+        (job / d.name).write_text(d.read_text(encoding="utf-8"), encoding="utf-8")
+    res = subprocess.run(
+        ["bash", str(CHTC_DIR / "build_containers.sh"), "f" * 40, "fffffff", "b" * 40, "ra_x"],
+        cwd=job,
+        env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    built = sorted(p.name for p in job.glob("*.sif"))
+    if fail_at:
+        assert res.returncode != 0 and "BOOM" in res.stdout and built == []
+        return
+    assert res.returncode == 0 and "BUILD_OK" in res.stdout, res.stderr
+    assert built == ["agent-base.sif", "agent-mcp.sif", "verifier.sif"]
+    calls = (job / "calls.txt").read_text(encoding="utf-8").splitlines()
+    assert [c.split()[-1] for c in calls] == [
+        "casa-base.def",
+        "agent-base.def",
+        "agent-mcp.def",
+        "verifier.def",
+    ]
+    assert f"ANALYST_FULL_SHA={'f' * 40} " in calls[0] and f"BENCH_FULL_SHA={'b' * 40} " in calls[0]
+
+
+def test_build_job_needs_clean_pushed_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    git = {"status": "", "branch": "origin/x", "rev-parse": "1234567"}
+    monkeypatch.setattr(chtc_bundle, "_git", lambda *a: git[a[0]])
+    monkeypatch.setattr(
+        chtc_bundle, "materialize_pack_source", lambda *a: (Path("x"), "f" * 40, "fffffff")
+    )
+    sub = chtc_bundle.render_build_sub("ra_00a11ea")
+    root = f"{OSDF_ROOT}/containers/radio-bench"
+    assert f"agent-mcp.sif={root}/rb-agent-mcp-fffffff-1234567.sif" in sub
+    assert f"verifier.sif={root}/rb-verifier-1234567.sif" in sub
+    assert "ON_SUCCESS" in sub
+    git["branch"] = ""
+    with pytest.raises(ValueError, match="push before building"):
+        chtc_bundle.render_build_sub("ra_00a11ea")
+    git["status"] = " M src/x.py"
+    with pytest.raises(ValueError, match="Uncommitted changes"):
+        chtc_bundle.render_build_sub("ra_00a11ea")
 
 
 def test_version_mismatch_stops_run() -> None:
