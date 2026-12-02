@@ -23,6 +23,10 @@ engine = "docker"
 docker_host = "auto"
 platform = "linux/amd64"
 
+# CHTC: set your own OSDF folder in bench.local.toml, e.g.
+# [chtc]
+# osdf_root = "osdf:///path-facility/data/<user>"
+
 [packs.ra_00a11ea]
 description = "Frozen v0.1 radio-analyst baseline"
 analyst_src = "https://github.com/skunkworks-ra/radio-analyst.git"

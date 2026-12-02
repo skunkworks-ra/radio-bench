@@ -40,24 +40,41 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.utils.trajectory_utils import format_trajectory_json, load_model_usage_from_trajectory
 
 from radio_bench.analysis._trace import extract_agent_runtime_diagnostics
+from radio_bench.config import load_bench_config
 from radio_bench.render_jobs import OPENCODE_IMPORT_PATH
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 AGENT_SUB_TMPL = SCRIPTS_DIR / "agent.sub.tmpl"
 VERIFIER_SUB_TMPL = SCRIPTS_DIR / "verifier.sub.tmpl"
 
-OSDF_CONTAINERS_PREFIX = "osdf:///path-facility/data/srikrishna.sekhar/containers/radio-bench"
-OSDF_INPUTS_PREFIX = "osdf:///path-facility/data/srikrishna.sekhar/data/radio-bench/inputs"
-OSDF_HANDOFF_DEFAULT = (
-    "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/"
-    "handoff_$(Cluster)_$(Process).tar.zst"
-)
-
 DEFAULT_MODEL = "jetstream/muse-glimmer"
 DEFAULT_BASE_URL = "https://llm.jetstream-cloud.org/api/v1"
 DEFAULT_API_KEY_ENV = "JETSTREAM_API_KEY"
 DEFAULT_API_FORMAT = "openai_chat_completions"
 DEFAULT_OPENCODE_VERSION = "1.19.5"
+
+
+def resolve_osdf_root() -> str:
+    """Return the configured OSDF folder; there is no default."""
+    root = load_bench_config().osdf_root
+    if not root:
+        raise ValueError(
+            "osdf_root is not set: add [chtc] osdf_root to bench.local.toml "
+            "or set RADIO_BENCH_OSDF_ROOT"
+        )
+    return root
+
+
+def default_container_image(name: str) -> str:
+    return f"{resolve_osdf_root()}/containers/radio-bench/{name}"
+
+
+def default_handoff_url() -> str:
+    return (
+        f"{resolve_osdf_root()}/data/outputs/radio-bench/handoff/"
+        "handoff_$(Cluster)_$(Process).tar.zst"
+    )
+
 
 _FORBIDDEN_TASK_BUNDLE_TOP = frozenset({"solution", "tests"})
 _FORBIDDEN_TASK_BUNDLE_FILES = frozenset(
@@ -249,7 +266,7 @@ def render_agent_sub(
     key_file: str | None = "jetstream.key",
     task_tar: str = "task_bundle.tar.gz",
     data_osdf_url: str | None = None,
-    handoff_osdf_url: str = OSDF_HANDOFF_DEFAULT,
+    handoff_osdf_url: str | None = None,
     cpus: int = 4,
     memory: str = "12 GB",
     disk: str = "10 GB",
@@ -263,6 +280,8 @@ def render_agent_sub(
     out_path: Path | None = None,
 ) -> str:
     """Render HTCondor submit file for Job 1 (Agent)."""
+    if handoff_osdf_url is None:
+        handoff_osdf_url = default_handoff_url()
     inputs: list[str] = ["run_ep_agent.py"]
     arg_parts: list[str] = ["run_ep_agent.py"]
 
@@ -882,7 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument(
         "--container-image",
         type=str,
-        default=f"{OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
+        default=None,
     )
     p_agent.add_argument("--model", type=str, default=DEFAULT_MODEL)
     p_agent.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL)
@@ -892,7 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--no-key-file", action="store_true")
     p_agent.add_argument("--task-tar", type=str, default="task_bundle.tar.gz")
     p_agent.add_argument("--data-osdf-url", type=str, default=None)
-    p_agent.add_argument("--handoff-osdf-url", type=str, default=OSDF_HANDOFF_DEFAULT)
+    p_agent.add_argument("--handoff-osdf-url", type=str, default=None)
     p_agent.add_argument("--cpus", type=int, default=4)
     p_agent.add_argument("--memory", type=str, default="12 GB")
     p_agent.add_argument("--disk", type=str, default="10 GB")
@@ -909,7 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument(
         "--container-image",
         type=str,
-        default=f"{OSDF_CONTAINERS_PREFIX}/rb-verifier-v1.sif",
+        default=None,
     )
     p_ver.add_argument("--handoff-osdf-url", type=str, required=True)
     p_ver.add_argument("--tests-tar", type=str, default="tests_bundle.tar.gz")
@@ -944,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "render-agent-sub":
         text = render_agent_sub(
-            container_image=args.container_image,
+            container_image=args.container_image or default_container_image("rb-agent-mcp-v1.sif"),
             model=args.model,
             base_url=args.base_url,
             api_key_env=args.api_key_env,
@@ -971,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "render-verifier-sub":
         text = render_verifier_sub(
-            container_image=args.container_image,
+            container_image=args.container_image or default_container_image("rb-verifier-v1.sif"),
             handoff_osdf_url=args.handoff_osdf_url,
             tests_tar=None if args.no_tests_tar else args.tests_tar,
             cpus=args.cpus,

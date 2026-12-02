@@ -333,6 +333,7 @@ class BenchConfig:
     packs: dict[str, PackConfig]
     engine: str = "podman"
     platform: str | None = None
+    osdf_root: str | None = None
 
     def __post_init__(self) -> None:
         norm_engine = str(self.engine).strip().lower()
@@ -344,6 +345,11 @@ class BenchConfig:
         if self.platform is not None:
             norm_platform = str(self.platform).strip()
             object.__setattr__(self, "platform", norm_platform or None)
+        if self.osdf_root is not None:
+            norm_root = str(self.osdf_root).strip().rstrip("/")
+            if norm_root and not norm_root.startswith("osdf:///"):
+                raise ValueError(f"osdf_root must start with osdf:///: {self.osdf_root!r}")
+            object.__setattr__(self, "osdf_root", norm_root or None)
 
     @property
     def tasks_dir(self) -> Path:
@@ -480,10 +486,11 @@ def _extract_flat_settings(doc: Mapping[str, Any]) -> dict[str, Any]:
         "default_pack",
         "engine",
         "platform",
+        "osdf_root",
     ):
         if top_key in doc and doc[top_key] is not None and not isinstance(doc[top_key], Mapping):
             merged[top_key] = doc[top_key]
-    for section_name in ("paths", "runtime"):
+    for section_name in ("paths", "runtime", "chtc"):
         sec = doc.get(section_name)
         if isinstance(sec, Mapping):
             for k, v in sec.items():
@@ -693,6 +700,7 @@ def load_bench_config(
         "default_pack": (DEFAULT_PACK_ID, 0),
         "engine": (builtin_engine, 0),
         "platform": (builtin_platform, 0),
+        "osdf_root": (None, 0),
     }
 
     raw_packs: dict[str, dict[str, Any]] = {}
@@ -751,6 +759,7 @@ def load_bench_config(
         "default_pack": "RADIO_BENCH_DEFAULT_PACK",
         "engine": "RADIO_BENCH_ENGINE",
         "platform": "RADIO_BENCH_PLATFORM",
+        "osdf_root": "RADIO_BENCH_OSDF_ROOT",
     }
     for key, env_var in env_map.items():
         env_val = eff_env.get(env_var, "").strip()
@@ -891,6 +900,7 @@ def load_bench_config(
         packs=packs,
         engine=resolved_engine,
         platform=resolved_platform,
+        osdf_root=values["osdf_root"][0],
     )
 
 

@@ -37,6 +37,7 @@ def _load_script_module(name: str, path: Path) -> Any:
 
 
 chtc_bundle = _load_script_module("chtc_bundle_mod", CHTC_DIR / "chtc_bundle.py")
+OSDF_ROOT = "osdf:///path-facility/data/test.user"
 run_ep_agent = _load_script_module("run_ep_agent_mod", CHTC_DIR / "run_ep_agent.py")
 run_ep_verifier = _load_script_module("run_ep_verifier_mod", CHTC_DIR / "run_ep_verifier.py")
 
@@ -261,11 +262,31 @@ def test_pack_excludes_oracle_tests_and_compose_and_dereferences(tmp_path: Path)
         assert not any(n.startswith("environment/data/") for n in tf.getnames())
 
 
+@pytest.fixture(autouse=True)
+def _osdf_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RADIO_BENCH_OSDF_ROOT", OSDF_ROOT)
+
+
+def test_osdf_root_from_config_and_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RADIO_BENCH_OSDF_ROOT", "osdf:///path-facility/data/other.user/")
+    assert chtc_bundle.default_container_image("a.sif") == (
+        "osdf:///path-facility/data/other.user/containers/radio-bench/a.sif"
+    )
+    monkeypatch.setenv("RADIO_BENCH_OSDF_ROOT", "/home/x")
+    with pytest.raises(ValueError, match="must start with osdf:///"):
+        chtc_bundle.resolve_osdf_root()
+    monkeypatch.delenv("RADIO_BENCH_OSDF_ROOT")
+    cfg = chtc_bundle.load_bench_config(ignore_local_config=True)
+    monkeypatch.setattr(chtc_bundle, "load_bench_config", lambda: cfg)
+    with pytest.raises(ValueError, match="osdf_root is not set"):
+        chtc_bundle.default_handoff_url()
+
+
 def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
     agent_sub_path = tmp_path / "agent.sub"
     agent_sub = chtc_bundle.render_agent_sub(
-        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
-        data_osdf_url=f"{chtc_bundle.OSDF_INPUTS_PREFIX}/3c391_input.tar.zst",
+        container_image=f"{OSDF_ROOT}/containers/radio-bench/rb-agent-mcp-v1.sif",
+        data_osdf_url=f"{OSDF_ROOT}/data/radio-bench/inputs/3c391_input.tar.zst",
         cpus=8,
         memory="28 GB",
         disk="30 GB",
@@ -286,25 +307,25 @@ def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
     assert "encrypt_input_files = jetstream.key" in agent_sub
     assert "transfer_output_files = out, ws_handoff.tar.zst" in agent_sub
     assert (
-        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/handoff_$(Cluster)_$(Process).tar.zst"
+        "osdf:///path-facility/data/test.user/data/outputs/radio-bench/handoff/handoff_$(Cluster)_$(Process).tar.zst"
         in agent_sub
     )
     assert "--data-tar 3c391_input.tar.zst" in agent_sub
 
     # Query strings in OSDF URLs must be stripped when forming local --data-tar/--handoff-tar names.
     q_agent = chtc_bundle.render_agent_sub(
-        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
-        data_osdf_url=f"{chtc_bundle.OSDF_INPUTS_PREFIX}/3c391_input.tar.zst?version=2",
+        container_image=f"{OSDF_ROOT}/containers/radio-bench/rb-agent-mcp-v1.sif",
+        data_osdf_url=f"{OSDF_ROOT}/data/radio-bench/inputs/3c391_input.tar.zst?version=2",
     )
     assert "--data-tar 3c391_input.tar.zst " in q_agent
     q_ver = chtc_bundle.render_verifier_sub(
-        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-verifier-v1.sif",
-        handoff_osdf_url="osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/handoff_1_0.tar.zst?foo=bar",
+        container_image=f"{OSDF_ROOT}/containers/radio-bench/rb-verifier-v1.sif",
+        handoff_osdf_url="osdf:///path-facility/data/test.user/data/outputs/radio-bench/handoff/handoff_1_0.tar.zst?foo=bar",
     )
     assert "--handoff-tar handoff_1_0.tar.zst " in q_ver
 
     smoke_agent_sub = chtc_bundle.render_agent_sub(
-        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-agent-mcp-v1.sif",
+        container_image=f"{OSDF_ROOT}/containers/radio-bench/rb-agent-mcp-v1.sif",
         key_file=None,
         smoke=True,
     )
@@ -312,11 +333,11 @@ def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
     assert "--smoke" in smoke_agent_sub
 
     handoff_url = (
-        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/"
+        "osdf:///path-facility/data/test.user/data/outputs/radio-bench/handoff/"
         "handoff_1392000_0.tar.zst"
     )
     verifier_sub = chtc_bundle.render_verifier_sub(
-        container_image=f"{chtc_bundle.OSDF_CONTAINERS_PREFIX}/rb-verifier-v1.sif",
+        container_image=f"{OSDF_ROOT}/containers/radio-bench/rb-verifier-v1.sif",
         handoff_osdf_url=handoff_url,
         cpus=4,
         memory="12 GB",
@@ -724,7 +745,7 @@ def test_chtc_bundle_cli_subcommands(tmp_path: Path) -> None:
 
     verifier_sub = tmp_path / "cli_verifier.sub"
     handoff = (
-        "osdf:///path-facility/data/srikrishna.sekhar/data/outputs/radio-bench/handoff/"
+        "osdf:///path-facility/data/test.user/data/outputs/radio-bench/handoff/"
         "handoff_100_0.tar.zst"
     )
     assert (
