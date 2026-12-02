@@ -7,7 +7,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT_INIT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TAG_ARG="v1"
 ONLY_ARG="all"
 PACK_ARG=""
 OUT_DIR_ARG=""
@@ -22,7 +21,6 @@ usage() {
 Usage: build_ep_sifs.sh [options]
 
 Options:
-  --tag <ver>                 Version tag for OCI images and .sif filenames (default: v1)
   --only <base|mcp|verifier|all>
                               Target image set to build (default: all)
   --pack <pack_id>            radio-analyst pack ID from bench.toml / bench.local.toml
@@ -38,18 +36,6 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --tag)
-            if [ "$#" -lt 2 ]; then
-                echo "Missing value for --tag" >&2
-                exit 2
-            fi
-            TAG_ARG="$2"
-            shift 2
-            ;;
-        --tag=*)
-            TAG_ARG="${1#--tag=}"
-            shift
-            ;;
         --only)
             if [ "$#" -lt 2 ]; then
                 echo "Missing value for --only" >&2
@@ -159,11 +145,6 @@ case "$ONLY_ARG" in
         ;;
 esac
 
-if [ -z "$TAG_ARG" ]; then
-    echo "--tag must not be empty" >&2
-    exit 2
-fi
-
 PYTHON_BIN="python"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1 || ! PYTHONPATH="$REPO_ROOT_INIT/src:${PYTHONPATH:-}" "$PYTHON_BIN" -c "import radio_bench.config" >/dev/null 2>&1; then
     if [ -x "$REPO_ROOT_INIT/.pixi/envs/default/bin/python" ]; then
@@ -228,6 +209,15 @@ fi
 
 mkdir -p "$CONTAINER_TMPDIR" "$MPLCONFIGDIR" "$OUT_DIR"
 
+BUILD_PATHS=(src suites configs images bench.toml pyproject.toml README.md)
+if [ -n "$(git -C "$REPO_ROOT" status --porcelain -- "${BUILD_PATHS[@]}")" ]; then
+    echo "Uncommitted changes; commit before building:" >&2
+    git -C "$REPO_ROOT" status --short -- "${BUILD_PATHS[@]}" >&2
+    exit 1
+fi
+BENCH_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+ANALYST_TAG="${RADIO_ANALYST_SHA:-none}"
+
 STAGE_ROOT=""
 cleanup() {
     if [ -n "$STAGE_ROOT" ] && [ -d "$STAGE_ROOT" ]; then
@@ -238,10 +228,10 @@ trap cleanup EXIT
 
 STAGE_ROOT="$(mktemp -d "$CONTAINER_TMPDIR/ep_sif_stage.XXXXXX")"
 
-CASA_BASE_IMG="localhost/radio-bench-ep-casa-base:${TAG_ARG}"
-AGENT_BASE_IMG="localhost/radio-bench-ep-agent-base:${TAG_ARG}"
-AGENT_MCP_IMG="localhost/radio-bench-ep-agent-mcp:${TAG_ARG}"
-VERIFIER_IMG="localhost/radio-bench-ep-verifier:${TAG_ARG}"
+CASA_BASE_IMG="localhost/radio-bench-ep-casa-base:${BENCH_SHA}"
+AGENT_BASE_IMG="localhost/radio-bench-ep-agent-base:${ANALYST_TAG}-${BENCH_SHA}"
+AGENT_MCP_IMG="localhost/radio-bench-ep-agent-mcp:${ANALYST_TAG}-${BENCH_SHA}"
+VERIFIER_IMG="localhost/radio-bench-ep-verifier:${BENCH_SHA}"
 
 image_exists() {
     "$CONTAINER_CLI" image inspect "$1" >/dev/null 2>&1
@@ -284,6 +274,7 @@ build_agent_base() {
         "${BUILD_FLAGS[@]}" \
         --target ep-agent-base \
         --build-arg "EP_CASA_BASE_IMAGE=${CASA_BASE_IMG}" \
+        --build-arg "RADIO_ANALYST_SHA=${RADIO_ANALYST_SHA}" \
         -t "$AGENT_BASE_IMG" \
         -f "$REPO_ROOT/images/ep-agent-base.Containerfile" \
         "$STAGE_ROOT/agent_ctx"
@@ -352,8 +343,9 @@ BUILT_SIFS=()
 convert_to_sif() {
     local oci_img="$1"
     local sif_stem="$2"
-    local sif_name="${sif_stem}-${TAG_ARG}.sif"
-    local tar_name="${sif_stem}-${TAG_ARG}.tar"
+    local sif_tag="$3"
+    local sif_name="${sif_stem}-${sif_tag}.sif"
+    local tar_name="${sif_stem}-${sif_tag}.tar"
     local sif_work="$STAGE_ROOT/sif_work"
 
     if [ "$SKIP_SIF" -eq 1 ]; then
@@ -394,7 +386,7 @@ case "$ONLY_ARG" in
     base)
         build_casa_base
         build_agent_base
-        convert_to_sif "$AGENT_BASE_IMG" "rb-agent-base"
+        convert_to_sif "$AGENT_BASE_IMG" "rb-agent-base" "$ANALYST_TAG"
         ;;
     mcp)
         if ! image_exists "$AGENT_BASE_IMG"; then
@@ -404,23 +396,23 @@ case "$ONLY_ARG" in
             build_agent_base
         fi
         build_agent_mcp
-        convert_to_sif "$AGENT_MCP_IMG" "rb-agent-mcp"
+        convert_to_sif "$AGENT_MCP_IMG" "rb-agent-mcp" "$ANALYST_TAG"
         ;;
     verifier)
         if ! image_exists "$CASA_BASE_IMG"; then
             build_casa_base
         fi
         build_verifier
-        convert_to_sif "$VERIFIER_IMG" "rb-verifier"
+        convert_to_sif "$VERIFIER_IMG" "rb-verifier" "$BENCH_SHA"
         ;;
     all)
         build_casa_base
         build_agent_base
-        convert_to_sif "$AGENT_BASE_IMG" "rb-agent-base"
+        convert_to_sif "$AGENT_BASE_IMG" "rb-agent-base" "$ANALYST_TAG"
         build_agent_mcp
-        convert_to_sif "$AGENT_MCP_IMG" "rb-agent-mcp"
+        convert_to_sif "$AGENT_MCP_IMG" "rb-agent-mcp" "$ANALYST_TAG"
         build_verifier
-        convert_to_sif "$VERIFIER_IMG" "rb-verifier"
+        convert_to_sif "$VERIFIER_IMG" "rb-verifier" "$BENCH_SHA"
         ;;
 esac
 

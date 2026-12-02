@@ -47,6 +47,20 @@ context_window_tokens = 131072
 disable_web_search = true
 pricing = { input_per_mtok = 1.00, output_per_mtok = 3.20, cache_read_per_mtok = 0.20, cache_write_5m_per_mtok = 1.00, cache_write_1h_per_mtok = 1.00 }
 
+[models.jetstream_muse_glimmer]
+harness = "opencode"
+model_name = "jetstream/muse-glimmer"
+api_format = "openai_chat_completions"
+base_url = "https://llm.jetstream-cloud.org/api/v1"
+api_key_env = "JETSTREAM_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 516096
+max_output_tokens = 8192
+disable_web_search = true
+aliases = ["muse-glimmer", "jetstream/muse-glimmer"]
+pricing = { input_per_mtok = 0.0, output_per_mtok = 0.0, cache_read_per_mtok = 0.0, cache_write_5m_per_mtok = 0.0, cache_write_1h_per_mtok = 0.0 }
+
 [models.tacc_kimi]
 harness = "opencode"
 model_name = "tacc/kimi"

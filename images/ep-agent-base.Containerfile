@@ -70,6 +70,8 @@ RUN printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata
 FROM ${EP_CASA_BASE_IMAGE} AS ep-agent-base
 
 ARG OPENCODE_VERSION=1.19.5
+ARG RADIO_ANALYST_SHA=unknown
+ENV RADIO_ANALYST_SHA=${RADIO_ANALYST_SHA}
 
 COPY run-step.sh /usr/local/bin/run-step.sh
 RUN apt-get update && apt-get install -y --no-install-recommends unzip nodejs npm \

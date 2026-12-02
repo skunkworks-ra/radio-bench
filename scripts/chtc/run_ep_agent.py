@@ -36,6 +36,15 @@ DEFAULT_MODEL = "jetstream/muse-glimmer"
 DEFAULT_API_KEY_ENV = "JETSTREAM_API_KEY"
 DEFAULT_API_FORMAT = "openai_chat_completions"
 DEFAULT_OPENCODE_VERSION = "1.19.5"
+# Same values as radio_bench.agents.
+RATE_LIMIT_MAX_RESUMES = 6
+RATE_LIMIT_BASE_WAIT_SEC = 30.0
+RATE_LIMIT_MAX_WAIT_SEC = 300.0
+RATE_LIMIT_RESUME_PROMPT = (
+    "The previous upstream API request hit an HTTP 429 rate limit. "
+    "Resume immediately from where you stopped and finish the remaining steps "
+    "without restarting already completed work."
+)
 DEFAULT_MCP_OPT_DIR = Path("/opt/mcp")
 DEFAULT_SIDECAR_SCRIPT = Path("/usr/local/bin/serve-mcp-sidecar.py")
 DEFAULT_CASA_PYTHON = Path("/opt/casa-venv/bin/python")
@@ -935,6 +944,7 @@ def _run_in_two_level_sandbox(
     timeout_sec: float | None,
     log_path: Path | None,
     mask_dir: Path = DEFAULT_MCP_OPT_DIR,
+    append_log: bool = False,
 ) -> tuple[int, bool, str]:
     """Run cmd inside the 2-level unshare mount+PID sandbox with PID-1 reaper shim.
 
@@ -982,7 +992,7 @@ def _run_in_two_level_sandbox(
     )
     os.close(ctrl_r)
 
-    log_fh = log_path.open("wb") if log_path is not None else None
+    log_fh = log_path.open("ab" if append_log else "wb") if log_path is not None else None
 
     def _drain_stdout() -> None:
         assert proc.stdout is not None
@@ -1043,6 +1053,91 @@ def _run_in_two_level_sandbox(
                 log_fh.close()
 
     return rc, timed_out, "".join(captured_chunks)
+
+
+def _check_analyst_version(task_sha: Any, image_sha: Any) -> None:
+    """Refuse to run a task in a container built from another radio-analyst version."""
+    t = str(task_sha or "").strip().lower()
+    c = str(image_sha or "").strip().lower()
+    if min(len(t), len(c)) < 7 or not (t.startswith(c) or c.startswith(t)):
+        raise RuntimeError(
+            f"radio-analyst version mismatch: task {t or 'unset'!r}, container {c or 'unset'!r}"
+        )
+
+
+def _last_session_and_retry_after(log_path: Path) -> tuple[str | None, float]:
+    """Same parsing as radio_bench.agents._extract_last_session_and_retry_after."""
+    session_id: str | None = None
+    retry_after = 0.0
+    if not log_path.is_file():
+        return None, 0.0
+    for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            ev = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        sid = ev.get("sessionID")
+        if isinstance(sid, str) and sid.strip():
+            session_id = sid.strip()
+        if str(ev.get("type") or "").strip().lower() != "error":
+            continue
+        err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+        data = err.get("data") if isinstance(err.get("data"), dict) else {}
+        headers = data.get("responseHeaders")
+        for hk, hv in headers.items() if isinstance(headers, dict) else ():
+            if str(hk).strip().lower() == "retry-after":
+                with contextlib.suppress(ValueError):
+                    retry_after = max(0.0, float(str(hv).strip())) or retry_after
+    return session_id, retry_after
+
+
+def _run_opencode_with_resume(
+    base_cmd: list[str],
+    tail_flags: list[str],
+    instruction: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: float,
+    log_path: Path,
+    sleep: Any = time.sleep,
+) -> tuple[int, bool, int]:
+    """Run opencode; on HTTP 429 wait and resume the same session within timeout_sec."""
+    deadline = time.monotonic() + timeout_sec
+    rc, timed_out, _ = _run_in_two_level_sandbox(
+        [*base_cmd, *tail_flags, "--", instruction],
+        cwd=cwd,
+        env=env,
+        timeout_sec=timeout_sec,
+        log_path=log_path,
+    )
+    resumes = 0
+    while not timed_out and resumes < RATE_LIMIT_MAX_RESUMES:
+        exc_type, _, _ = classify_opencode_run(log_path, exit_code=rc, timed_out=False)
+        if exc_type != "ApiRateLimitError":
+            break
+        session_id, retry_after = _last_session_and_retry_after(log_path)
+        if not session_id:
+            break
+        resumes += 1
+        backoff = min(RATE_LIMIT_BASE_WAIT_SEC * 2 ** (resumes - 1), RATE_LIMIT_MAX_WAIT_SEC)
+        wait_sec = max(backoff, retry_after)
+        if wait_sec >= deadline - time.monotonic():
+            timed_out = True
+            break
+        print(f"[run_ep_agent] HTTP 429, resume {resumes} in {wait_sec:.0f}s", file=sys.stderr)
+        sleep(wait_sec)
+        rc, timed_out, _ = _run_in_two_level_sandbox(
+            [*base_cmd, "--session", session_id, *tail_flags, "--", RATE_LIMIT_RESUME_PROMPT],
+            cwd=cwd,
+            env=env,
+            timeout_sec=max(1.0, deadline - time.monotonic()),
+            log_path=log_path,
+            append_log=True,
+        )
+    return rc, timed_out, resumes
 
 
 def _mcp_http_rpc(
@@ -1554,6 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
             env_sec = dict(task_toml.get("environment") or {})
             ver_sec = dict(task_toml.get("verifier") or {})
 
+            _check_analyst_version(meta.get("analyst_sha"), os.environ.get("RADIO_ANALYST_SHA"))
             arm = str(meta.get("arm") or "00_none").strip()
             agent_meta["arm"] = arm
             omp_threads = str(
@@ -1690,16 +1786,8 @@ def main(argv: list[str] | None = None) -> int:
                 "run",
                 "--format=json",
             ]
-            if args.variant:
-                opencode_cmd.extend(["--variant", args.variant])
-            opencode_cmd.extend(
-                [
-                    "--thinking",
-                    "--dangerously-skip-permissions",
-                    "--",
-                    rendered_instruction,
-                ]
-            )
+            tail_flags = ["--variant", args.variant] if args.variant else []
+            tail_flags += ["--thinking", "--dangerously-skip-permissions"]
 
             # Pass the secret key ONLY in the subprocess env dict, never in global os.environ.
             opencode_env = dict(base_env)
@@ -1711,8 +1799,10 @@ def main(argv: list[str] | None = None) -> int:
 
             opencode_log_path = logs_agent_dir / "opencode.txt"
             agent_meta["agent_execution_started_at"] = _utc_now_iso()
-            oc_rc, oc_timed_out, _ = _run_in_two_level_sandbox(
+            oc_rc, oc_timed_out, oc_resumes = _run_opencode_with_resume(
                 opencode_cmd,
+                tail_flags,
+                rendered_instruction,
                 cwd=workspace_dir,
                 env=opencode_env,
                 timeout_sec=agent_timeout_sec,
@@ -1721,6 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
             agent_meta["agent_execution_finished_at"] = _utc_now_iso()
             agent_meta["opencode_exit_code"] = oc_rc
             agent_meta["timed_out"] = oc_timed_out
+            agent_meta["rate_limit_resumes"] = oc_resumes
 
             exc_type, exc_msg, diag = classify_opencode_run(
                 opencode_log_path,

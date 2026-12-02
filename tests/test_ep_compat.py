@@ -445,7 +445,7 @@ def test_build_ep_sifs_script_syntax_and_flags() -> None:
 
     help_res = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
     assert help_res.returncode == 0, help_res.stderr
-    assert "--tag" in help_res.stdout
+    assert "--tag" not in help_res.stdout
     assert "--only" in help_res.stdout
 
     text = script.read_text(encoding="utf-8")
@@ -457,7 +457,10 @@ def test_build_ep_sifs_script_syntax_and_flags() -> None:
     assert 'cp -r "$REPO_ROOT/configs"' not in text
     assert "rb-agent-base" in text
     assert "rb-agent-mcp" in text
-    assert "rb-verifier" in text
+    assert '"rb-agent-base" "$ANALYST_TAG"' in text
+    assert '"rb-agent-mcp" "$ANALYST_TAG"' in text
+    assert '"rb-verifier" "$BENCH_SHA"' in text
+    assert "Uncommitted changes" in text
     assert "HOST_CASA_DATA" in text
     assert "RADIO_ANALYST_REPO" in text
     assert "\u2013" not in text and "\u2014" not in text

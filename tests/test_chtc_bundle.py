@@ -91,6 +91,7 @@ def _make_compiled_task(root: Path, variant_name: str = "s2_e2e_synth__ra_local_
 task_id = "{variant_name}"
 base_task = "s2_e2e_synth"
 pack_id = "ra_local"
+analyst_sha = "abc1234"
 arm = "11_full"
 suite = "synth"
 stage = "e2e"
@@ -107,6 +108,10 @@ workdir = "/workspace"
 [verifier]
 environment_mode = "separate"
 timeout_sec = 600.0
+
+[verifier.environment]
+cpus = 4
+memory_mb = 8192
 """,
         encoding="utf-8",
     )
@@ -746,7 +751,7 @@ def test_wal_checkpoint_key_unlink_and_verifier_helpers(
         }
 
 
-def test_chtc_bundle_cli_subcommands(tmp_path: Path) -> None:
+def test_chtc_bundle_cli_subcommands(tmp_path: Path, _committed_models: None) -> None:
     task_dir = _make_compiled_task(tmp_path)
     packed = tmp_path / "cli_packed"
     assert chtc_bundle.main(["pack", str(task_dir), "--out-dir", str(packed)]) == 0
@@ -754,7 +759,20 @@ def test_chtc_bundle_cli_subcommands(tmp_path: Path) -> None:
     assert (packed / "tests_bundle.tar.gz").is_file()
 
     agent_sub = tmp_path / "cli_agent.sub"
-    assert chtc_bundle.main(["render-agent-sub", "--out", str(agent_sub), "--cpus", "4"]) == 0
+    assert (
+        chtc_bundle.main(
+            [
+                "render-agent-sub",
+                "--out",
+                str(agent_sub),
+                "--task-dir",
+                str(task_dir),
+                "--model",
+                "muse-glimmer",
+            ]
+        )
+        == 0
+    )
     assert agent_sub.is_file()
 
     verifier_sub = tmp_path / "cli_verifier.sub"
@@ -764,11 +782,118 @@ def test_chtc_bundle_cli_subcommands(tmp_path: Path) -> None:
     )
     assert (
         chtc_bundle.main(
-            ["render-verifier-sub", "--out", str(verifier_sub), "--handoff-osdf-url", handoff]
+            [
+                "render-verifier-sub",
+                "--out",
+                str(verifier_sub),
+                "--task-dir",
+                str(task_dir),
+                "--handoff-osdf-url",
+                handoff,
+            ]
         )
         == 0
     )
     assert verifier_sub.is_file()
+
+
+@pytest.fixture
+def _committed_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = chtc_bundle.load_models_config(ignore_local_config=True, env={})
+    monkeypatch.setattr(chtc_bundle, "load_models_config", lambda: models)
+
+
+def test_job_files_use_task_and_model_settings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], _committed_models: None
+) -> None:
+    task_dir = _make_compiled_task(tmp_path)
+    toml = task_dir / "task.toml"
+    text = toml.read_text(encoding="utf-8")
+    text = text.replace("cpus = 4", "cpus = 8").replace("memory_mb = 8192", "memory_mb = 12288")
+    text = text.replace("timeout_sec = 1800.0", "timeout_sec = 3600.0")
+    toml.write_text(text.replace("timeout_sec = 600.0", "timeout_sec = 1200.0"), encoding="utf-8")
+
+    base = ["render-agent-sub", "--task-dir", str(task_dir), "--model"]
+    assert chtc_bundle.main([*base, "muse-glimmer"]) == 0
+    sub = capsys.readouterr().out
+    assert "rb-agent-mcp-abc1234.sif" in sub
+    assert "request_cpus = 8" in sub and "request_memory = 12288 MB" in sub
+    assert "--timeout-sec 3600.0" in sub
+    assert "--context-window 516096" in sub and "--max-output-tokens 8192" in sub
+    assert "--base-url https://llm.jetstream-cloud.org/api/v1 " in sub
+
+    ver = ["render-verifier-sub", "--task-dir", str(task_dir)]
+    assert chtc_bundle.main([*ver, "--handoff-osdf-url", f"{OSDF_ROOT}/h_1_0.tar.zst"]) == 0
+    vsub = capsys.readouterr().out
+    assert "request_cpus = 8" in vsub and "--timeout-sec 1200.0" in vsub
+    assert f"/{chtc_bundle.verifier_image_name()}" in vsub
+
+    with pytest.raises(ValueError, match="Unknown or ambiguous model"):
+        chtc_bundle.main([*base, "no-such-model"])
+    with pytest.raises(ValueError, match="does not match task"):
+        chtc_bundle.main(
+            [*base, "muse-glimmer", "--container-image", "osdf:///x/rb-agent-mcp-ffff999.sif"]
+        )
+    toml.write_text(toml.read_text().replace("11_full", "00_none"), encoding="utf-8")
+    task = chtc_bundle.read_task_settings(task_dir)
+    assert chtc_bundle.agent_image_name(task) == "rb-agent-base-abc1234.sif"
+
+
+def test_version_mismatch_stops_run() -> None:
+    run_ep_agent._check_analyst_version("abc1234", "abc1234def")
+    for task_sha, image_sha in (("abc1234", "fff1234"), ("", "abc1234"), ("abc1234", None)):
+        with pytest.raises(RuntimeError, match="version mismatch"):
+            run_ep_agent._check_analyst_version(task_sha, image_sha)
+
+
+def test_rate_limit_resumes_same_session_and_keeps_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from radio_bench import agents
+
+    assert run_ep_agent.RATE_LIMIT_MAX_RESUMES == agents._DEFAULT_RATE_LIMIT_MAX_RESUMES
+    assert run_ep_agent.RATE_LIMIT_BASE_WAIT_SEC == agents._DEFAULT_RATE_LIMIT_BASE_WAIT_SEC
+    assert run_ep_agent.RATE_LIMIT_MAX_WAIT_SEC == agents._DEFAULT_RATE_LIMIT_MAX_WAIT_SEC
+    assert run_ep_agent.RATE_LIMIT_RESUME_PROMPT == agents._RATE_LIMIT_RESUME_PROMPT
+
+    limited = json.dumps(
+        {
+            "type": "error",
+            "sessionID": "ses_1",
+            "error": {
+                "name": "APIError",
+                "data": {"message": "Too many", "statusCode": 429, "responseHeaders": {}},
+            },
+        }
+    )
+    done = json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}})
+    cmds: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    # Skip the namespaces, keep the real log handling.
+    def _fake_popen(cmd, **kw):
+        inner = json.loads(cmd[-1])["cmd"]
+        cmds.append(inner)
+        line = done if "--session" in inner else limited
+        return real_popen([sys.executable, "-c", f"print({line!r})"], **kw)
+
+    monkeypatch.setattr(run_ep_agent.subprocess, "Popen", _fake_popen)
+    log = tmp_path / "opencode.txt"
+    waits: list[float] = []
+    kw = {"cwd": tmp_path, "env": dict(os.environ), "log_path": log, "sleep": waits.append}
+    rc, timed_out, n = run_ep_agent._run_opencode_with_resume(
+        ["opencode", "run"], ["--thinking"], "do it", timeout_sec=900.0, **kw
+    )
+    assert (rc, timed_out, n, waits) == (0, False, 1, [30.0])
+    assert cmds[1][2:4] == ["--session", "ses_1"]
+    assert log.read_text().splitlines() == [limited, done]
+    assert run_ep_agent.classify_opencode_run(log, exit_code=0, timed_out=False)[0] is None
+
+    # A wait that does not fit in the task's time limit counts as a timeout.
+    _, timed_out, _ = run_ep_agent._run_opencode_with_resume(
+        ["opencode", "run"], ["--thinking"], "do it", timeout_sec=20.0, **kw
+    )
+    assert timed_out and waits == [30.0]
 
 
 def test_pid1_reaper_preserves_nonzero_exit_code_and_timeout(tmp_path: Path) -> None:

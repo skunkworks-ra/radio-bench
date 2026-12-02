@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import tomllib
@@ -40,8 +41,8 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.utils.trajectory_utils import format_trajectory_json, load_model_usage_from_trajectory
 
 from radio_bench.analysis._trace import extract_agent_runtime_diagnostics
-from radio_bench.config import load_bench_config
-from radio_bench.render_jobs import OPENCODE_IMPORT_PATH
+from radio_bench.config import load_bench_config, load_models_config
+from radio_bench.render_jobs import OPENCODE_IMPORT_PATH, _build_single_agent_dict
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 AGENT_SUB_TMPL = SCRIPTS_DIR / "agent.sub.tmpl"
@@ -52,6 +53,7 @@ DEFAULT_BASE_URL = "https://llm.jetstream-cloud.org/api/v1"
 DEFAULT_API_KEY_ENV = "JETSTREAM_API_KEY"
 DEFAULT_API_FORMAT = "openai_chat_completions"
 DEFAULT_OPENCODE_VERSION = "1.19.5"
+TOOL_ARMS = frozenset({"10_tools", "11_full", "11_orchestrated"})
 
 
 def resolve_osdf_root() -> str:
@@ -67,6 +69,80 @@ def resolve_osdf_root() -> str:
 
 def default_container_image(name: str) -> str:
     return f"{resolve_osdf_root()}/containers/radio-bench/{name}"
+
+
+def agent_image_name(task: dict[str, Any]) -> str:
+    stem = "rb-agent-mcp" if task["arm"] in TOOL_ARMS else "rb-agent-base"
+    return f"{stem}-{task['analyst_sha']}.sif"
+
+
+def verifier_image_name() -> str:
+    """Verifier containers are named by radio-bench commit."""
+    repo = Path(__file__).resolve().parents[2]
+    out = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short=7", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return f"rb-verifier-{out.stdout.strip()}.sif"
+
+
+def read_task_settings(task_dir: Path) -> dict[str, Any]:
+    """Read arm, radio-analyst version and limits from a compiled task's task.toml."""
+    doc = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    meta, env, ver = doc["metadata"], doc["environment"], doc["verifier"]
+    ver_env = ver["environment"]
+    return {
+        "arm": str(meta["arm"]),
+        "analyst_sha": str(meta["analyst_sha"]),
+        "agent_cpus": int(env["cpus"]),
+        "agent_memory": f"{int(env['memory_mb'])} MB",
+        "agent_timeout_sec": float(doc["agent"]["timeout_sec"]),
+        "verifier_cpus": int(ver_env["cpus"]),
+        "verifier_memory": f"{int(ver_env['memory_mb'])} MB",
+        "verifier_timeout_sec": float(ver["timeout_sec"]),
+    }
+
+
+def check_agent_image(container_image: str, task: dict[str, Any]) -> None:
+    got = Path(urllib.parse.urlsplit(container_image).path).name
+    want = agent_image_name(task)
+    if got != want:
+        raise ValueError(f"Container {got!r} does not match task (expected {want!r})")
+
+
+def read_model_settings(name: str) -> dict[str, Any]:
+    """Resolve a model by key, alias or model name with the same settings as local jobs."""
+    models = load_models_config().models
+    hits = [
+        m for m in models.values() if name == m.key or name == m.model_name or name in m.aliases
+    ]
+    if len(hits) != 1:
+        raise ValueError(f"Unknown or ambiguous model {name!r}; known: {', '.join(sorted(models))}")
+    m = hits[0]
+    if m.harness != "opencode":
+        raise ValueError(f"Model {m.key!r} uses {m.harness}; the cluster runner is opencode only")
+    if m.opencode_config:
+        raise ValueError(f"Model {m.key!r} has opencode_config, not supported on the cluster")
+    if not m.disable_web_search:
+        raise ValueError(f"Model {m.key!r} allows web search, not supported on the cluster")
+    if m.opencode_version and m.opencode_version != DEFAULT_OPENCODE_VERSION:
+        raise ValueError(f"Model {m.key!r} needs opencode {m.opencode_version}")
+    cfg = _build_single_agent_dict(m)
+    provider, model_id = m.model_name.split("/", 1)
+    limit = cfg["kwargs"]["opencode_config"]["provider"][provider]["models"][model_id]["limit"]
+    missing = [k for k in ("base_url", "model_api_key_name", "model_api_format") if not cfg.get(k)]
+    if missing:
+        raise ValueError(f"Model {m.key!r} is missing {', '.join(missing)}")
+    return {
+        "model": m.model_name,
+        "base_url": cfg["base_url"],
+        "api_key_env": cfg["model_api_key_name"],
+        "api_format": cfg["model_api_format"],
+        "context_window": int(limit["context"]),
+        "max_output_tokens": int(limit["output"]),
+    }
 
 
 def default_handoff_url() -> str:
@@ -903,17 +979,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
     )
-    p_agent.add_argument("--model", type=str, default=DEFAULT_MODEL)
-    p_agent.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL)
-    p_agent.add_argument("--api-key-env", type=str, default=DEFAULT_API_KEY_ENV)
-    p_agent.add_argument("--api-format", type=str, default=DEFAULT_API_FORMAT)
+    p_agent.add_argument("--task-dir", type=Path, default=None, help="Compiled task directory.")
+    p_agent.add_argument("--model", type=str, default=None, help="Model from the model files.")
+    p_agent.add_argument("--base-url", type=str, default=None)
+    p_agent.add_argument("--api-key-env", type=str, default=None)
+    p_agent.add_argument("--api-format", type=str, default=None)
     p_agent.add_argument("--key-file", type=str, default="jetstream.key")
     p_agent.add_argument("--no-key-file", action="store_true")
     p_agent.add_argument("--task-tar", type=str, default="task_bundle.tar.gz")
     p_agent.add_argument("--data-osdf-url", type=str, default=None)
     p_agent.add_argument("--handoff-osdf-url", type=str, default=None)
-    p_agent.add_argument("--cpus", type=int, default=4)
-    p_agent.add_argument("--memory", type=str, default="12 GB")
+    p_agent.add_argument("--cpus", type=int, default=None)
+    p_agent.add_argument("--memory", type=str, default=None)
     p_agent.add_argument("--disk", type=str, default="10 GB")
     p_agent.add_argument("--timeout-sec", type=float, default=None)
     p_agent.add_argument("--variant", type=str, default=None)
@@ -930,11 +1007,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
     )
+    p_ver.add_argument("--task-dir", type=Path, default=None, help="Compiled task directory.")
     p_ver.add_argument("--handoff-osdf-url", type=str, required=True)
     p_ver.add_argument("--tests-tar", type=str, default="tests_bundle.tar.gz")
     p_ver.add_argument("--no-tests-tar", action="store_true")
-    p_ver.add_argument("--cpus", type=int, default=4)
-    p_ver.add_argument("--memory", type=str, default="12 GB")
+    p_ver.add_argument("--cpus", type=int, default=None)
+    p_ver.add_argument("--memory", type=str, default=None)
     p_ver.add_argument("--disk", type=str, default="10 GB")
     p_ver.add_argument("--timeout-sec", type=float, default=None)
     p_ver.add_argument("--smoke", action="store_true")
@@ -962,23 +1040,36 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "render-agent-sub":
+        if args.smoke:
+            if not args.container_image:
+                raise ValueError("--smoke needs --container-image")
+            task: dict[str, Any] = {}
+            model: dict[str, Any] = {}
+            image = args.container_image
+        else:
+            if args.task_dir is None or args.model is None:
+                raise ValueError("--task-dir and --model are required unless --smoke")
+            task = read_task_settings(args.task_dir)
+            model = read_model_settings(args.model)
+            image = args.container_image or default_container_image(agent_image_name(task))
+            check_agent_image(image, task)
         text = render_agent_sub(
-            container_image=args.container_image or default_container_image("rb-agent-mcp-v1.sif"),
-            model=args.model,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-            api_format=args.api_format,
+            container_image=image,
+            model=model.get("model", DEFAULT_MODEL),
+            base_url=args.base_url or model.get("base_url", DEFAULT_BASE_URL),
+            api_key_env=args.api_key_env or model.get("api_key_env", DEFAULT_API_KEY_ENV),
+            api_format=args.api_format or model.get("api_format", DEFAULT_API_FORMAT),
             key_file=None if args.no_key_file else args.key_file,
             task_tar=args.task_tar,
             data_osdf_url=args.data_osdf_url,
             handoff_osdf_url=args.handoff_osdf_url,
-            cpus=args.cpus,
-            memory=args.memory,
+            cpus=args.cpus or task.get("agent_cpus", 4),
+            memory=args.memory or task.get("agent_memory", "12 GB"),
             disk=args.disk,
-            timeout_sec=args.timeout_sec,
+            timeout_sec=args.timeout_sec or task.get("agent_timeout_sec"),
             variant=args.variant,
-            context_window=args.context_window,
-            max_output_tokens=args.max_output_tokens,
+            context_window=args.context_window or model.get("context_window"),
+            max_output_tokens=args.max_output_tokens or model.get("max_output_tokens"),
             smoke=bool(args.smoke),
             out_path=args.out,
         )
@@ -989,14 +1080,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "render-verifier-sub":
+        if args.task_dir is None and not args.smoke:
+            raise ValueError("--task-dir is required unless --smoke")
+        task = {} if args.smoke else read_task_settings(args.task_dir)
         text = render_verifier_sub(
-            container_image=args.container_image or default_container_image("rb-verifier-v1.sif"),
+            container_image=args.container_image or default_container_image(verifier_image_name()),
             handoff_osdf_url=args.handoff_osdf_url,
             tests_tar=None if args.no_tests_tar else args.tests_tar,
-            cpus=args.cpus,
-            memory=args.memory,
+            cpus=args.cpus or task.get("verifier_cpus", 4),
+            memory=args.memory or task.get("verifier_memory", "12 GB"),
             disk=args.disk,
-            timeout_sec=args.timeout_sec,
+            timeout_sec=args.timeout_sec or task.get("verifier_timeout_sec"),
             smoke=bool(args.smoke),
             out_path=args.out,
         )
