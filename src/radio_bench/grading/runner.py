@@ -17,6 +17,7 @@ import numpy as np
 
 from radio_bench.config import is_under_slash_tmp, reject_slash_tmp
 from radio_bench.grading.extractors import extract_workspace, resolve_scratch_root
+from radio_bench.grading.extractors.common import _running_in_container
 from radio_bench.grading.rubric import RubricEvaluationResult, evaluate_rubric
 from radio_bench.grading.schema import (
     ExtractConfig,
@@ -308,7 +309,7 @@ def configure_container_scratch_env(task_hint: str = "runner") -> Path:
     """Configure non-`/tmp` scratch environment (`OMP_WAIT_POLICY=PASSIVE`, `TMPDIR`, `MPLCONFIGDIR`)."""
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     cur_tmp = os.environ.get("TMPDIR", "").strip()
-    in_container = Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+    in_container = _running_in_container()
     if not cur_tmp or is_under_slash_tmp(cur_tmp):
         var_tmp = Path("/var/tmp")
         if in_container and var_tmp.exists() and os.access(var_tmp, os.W_OK):

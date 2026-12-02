@@ -77,7 +77,13 @@ _MS_SUBTABLE_NAMES: frozenset[str] = frozenset(
 
 
 def _running_in_container() -> bool:
-    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+    """Return True when running inside a Docker, Podman, or Apptainer/Singularity container."""
+    return (
+        Path("/.dockerenv").exists()
+        or Path("/run/.containerenv").exists()
+        or bool(os.environ.get("APPTAINER_CONTAINER", "").strip())
+        or bool(os.environ.get("SINGULARITY_CONTAINER", "").strip())
+    )
 
 
 def resolve_scratch_root(scratch_root: Path | None = None) -> Path:
