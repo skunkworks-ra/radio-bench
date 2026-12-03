@@ -48,6 +48,15 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 AGENT_SUB_TMPL = SCRIPTS_DIR / "agent.sub.tmpl"
 VERIFIER_SUB_TMPL = SCRIPTS_DIR / "verifier.sub.tmpl"
 REPO_DIR = SCRIPTS_DIR.parents[1]
+AGENT_IMAGE_PATHS = ("images/apptainer", "images/serve_mcp_sidecar.py")
+# bench.toml is left out: it holds image_commit itself and is updated after each build.
+VERIFIER_IMAGE_PATHS = (
+    "images/apptainer",
+    "src",
+    "suites",
+    "pyproject.toml",
+    "configs/models.toml",
+)
 BUILD_PATHS = (
     "src",
     "suites",
@@ -93,13 +102,31 @@ def bench_sha() -> str:
     return _git("rev-parse", "--short=7", "HEAD")
 
 
+def image_commit(paths: tuple[str, ...]) -> str:
+    """Commit the containers were built from; stops if what they contain changed since then."""
+    commit = load_bench_config().image_commit
+    if not commit:
+        raise ValueError("image_commit is not set: add [chtc] image_commit to bench.toml")
+    if not re.fullmatch(r"[0-9a-f]{7,40}", commit.lower()):
+        raise ValueError(f"image_commit must be a commit id, got {commit!r}")
+    try:
+        commit = _git("rev-parse", "--verify", "--quiet", f"{commit.lower()}^{{commit}}")[:7]
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"image_commit {commit!r} is not in this repo; git fetch first") from exc
+    changed = _git("diff", "--name-only", commit, "--", *paths)
+    changed += _git("ls-files", "--others", "--exclude-standard", "--", *paths)
+    if changed:
+        raise ValueError(f"Changed since containers were built at {commit}; rebuild:\n{changed}")
+    return commit
+
+
 def agent_image_name(task: dict[str, Any]) -> str:
     stem = "rb-agent-mcp" if task["arm"] in TOOL_ARMS else "rb-agent-base"
-    return f"{stem}-{task['analyst_sha']}-{bench_sha()}.sif"
+    return f"{stem}-{task['analyst_sha']}-{image_commit(AGENT_IMAGE_PATHS)}.sif"
 
 
 def verifier_image_name() -> str:
-    return f"rb-verifier-{bench_sha()}.sif"
+    return f"rb-verifier-{image_commit(VERIFIER_IMAGE_PATHS)}.sif"
 
 
 def render_build_sub(pack_id: str, out_path: Path | None = None) -> str:

@@ -269,6 +269,7 @@ def test_pack_excludes_oracle_tests_and_compose_and_dereferences(tmp_path: Path)
 
 @pytest.fixture(autouse=True)
 def _osdf_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RADIO_BENCH_IMAGE_COMMIT", "1234567")
     monkeypatch.setenv("RADIO_BENCH_OSDF_ROOT", OSDF_ROOT)
 
 
@@ -801,6 +802,7 @@ def test_chtc_bundle_cli_subcommands(tmp_path: Path, _committed_models: None) ->
 def _committed_models(monkeypatch: pytest.MonkeyPatch) -> None:
     models = chtc_bundle.load_models_config(ignore_local_config=True, env={})
     monkeypatch.setattr(chtc_bundle, "load_models_config", lambda: models)
+    monkeypatch.setattr(chtc_bundle, "_git", lambda *a: "1234567" if a[0] == "rev-parse" else "")
 
 
 def test_job_files_use_task_and_model_settings(
@@ -816,7 +818,7 @@ def test_job_files_use_task_and_model_settings(
     base = ["render-agent-sub", "--task-dir", str(task_dir), "--model"]
     assert chtc_bundle.main([*base, "muse-glimmer"]) == 0
     sub = capsys.readouterr().out
-    assert f"rb-agent-mcp-abc1234-{chtc_bundle.bench_sha()}.sif" in sub
+    assert "rb-agent-mcp-abc1234-1234567.sif" in sub
     assert "request_cpus = 8" in sub and "request_memory = 12288 MB" in sub
     assert "--timeout-sec 3600.0" in sub
     assert "--context-window 516096" in sub and "--max-output-tokens 8192" in sub
@@ -826,7 +828,7 @@ def test_job_files_use_task_and_model_settings(
     assert chtc_bundle.main([*ver, "--handoff-osdf-url", f"{OSDF_ROOT}/h_1_0.tar.zst"]) == 0
     vsub = capsys.readouterr().out
     assert "request_cpus = 8" in vsub and "--timeout-sec 1200.0" in vsub
-    assert f"/{chtc_bundle.verifier_image_name()}" in vsub
+    assert "/rb-verifier-1234567.sif" in vsub
 
     with pytest.raises(ValueError, match="Unknown or ambiguous model"):
         chtc_bundle.main([*base, "no-such-model"])
@@ -906,6 +908,61 @@ def test_build_job_needs_clean_pushed_code(monkeypatch: pytest.MonkeyPatch) -> N
     git["status"] = " M src/x.py"
     with pytest.raises(ValueError, match="Uncommitted changes"):
         chtc_bundle.render_build_sub("ra_00a11ea")
+
+
+def test_image_commit_outlives_head_but_not_content_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real git repo: names stay put on new commits; changed container content stops."""
+
+    def git(*args: str) -> str:
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(tmp_path), *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    grader = tmp_path / "src" / "radio_bench" / "grading" / "g.py"
+    grader.parent.mkdir(parents=True)
+    grader.write_text("a = 1\n", encoding="utf-8")
+    git("add", "src")
+    git("commit", "-q", "-m", "one")
+    built = git("rev-parse", "--short=7", "HEAD")
+    monkeypatch.setattr(chtc_bundle, "REPO_DIR", tmp_path)
+    monkeypatch.setenv("RADIO_BENCH_IMAGE_COMMIT", built)
+    (tmp_path / "notes.txt").write_text("x\n", encoding="utf-8")
+    git("add", "notes.txt")
+    git("commit", "-q", "-m", "two")
+    assert chtc_bundle.verifier_image_name() == f"rb-verifier-{built}.sif"
+    grader.write_text("a = 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Changed since containers were built"):
+        chtc_bundle.verifier_image_name()
+    git("commit", "-q", "-am", "three")
+    with pytest.raises(ValueError, match="grading/g.py"):
+        chtc_bundle.verifier_image_name()
+    task = {"arm": "00_none", "analyst_sha": "abc1234"}
+    assert chtc_bundle.agent_image_name(task) == f"rb-agent-base-abc1234-{built}.sif"
+
+    # Other grader code, new files and deleted files also stop; a long or uppercase id is fine.
+    git("checkout", "-q", built)
+    extra = tmp_path / "src" / "radio_bench" / "config.py"
+    extra.write_text("x\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="radio_bench/config.py"):
+        chtc_bundle.verifier_image_name()
+    extra.unlink()
+    grader.unlink()
+    with pytest.raises(ValueError, match="grading/g.py"):
+        chtc_bundle.verifier_image_name()
+    git("checkout", "-q", "--", "src")
+    monkeypatch.setenv("RADIO_BENCH_IMAGE_COMMIT", git("rev-parse", built).upper())
+    assert chtc_bundle.verifier_image_name() == f"rb-verifier-{built}.sif"
+    sidecar = tmp_path / "images" / "serve_mcp_sidecar.py"
+    sidecar.parent.mkdir()
+    sidecar.write_text("x\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="serve_mcp_sidecar"):
+        chtc_bundle.agent_image_name(task)
+    for bad, msg in (("HEAD", "must be a commit id"), ("deadbee", "not in this repo")):
+        monkeypatch.setenv("RADIO_BENCH_IMAGE_COMMIT", bad)
+        with pytest.raises(ValueError, match=msg):
+            chtc_bundle.verifier_image_name()
 
 
 def test_version_mismatch_stops_run() -> None:

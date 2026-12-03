@@ -334,6 +334,7 @@ class BenchConfig:
     engine: str = "podman"
     platform: str | None = None
     osdf_root: str | None = None
+    image_commit: str | None = None
 
     def __post_init__(self) -> None:
         norm_engine = str(self.engine).strip().lower()
@@ -488,6 +489,7 @@ def _extract_flat_settings(doc: Mapping[str, Any]) -> dict[str, Any]:
         "platform",
         "osdf_root",
         "chtc_user",
+        "image_commit",
     ):
         if top_key in doc and doc[top_key] is not None and not isinstance(doc[top_key], Mapping):
             merged[top_key] = doc[top_key]
@@ -724,6 +726,7 @@ def load_bench_config(
         "engine": (builtin_engine, 0),
         "platform": (builtin_platform, 0),
         "osdf_root": (None, 0),
+        "image_commit": (None, 0),
         "chtc_user": (None, 0),
     }
 
@@ -789,6 +792,7 @@ def load_bench_config(
         "engine": "RADIO_BENCH_ENGINE",
         "platform": "RADIO_BENCH_PLATFORM",
         "osdf_root": "RADIO_BENCH_OSDF_ROOT",
+        "image_commit": "RADIO_BENCH_IMAGE_COMMIT",
         "chtc_user": "RADIO_BENCH_CHTC_USER",
     }
     for key, env_var in env_map.items():
@@ -930,6 +934,7 @@ def load_bench_config(
         packs=packs,
         engine=resolved_engine,
         platform=resolved_platform,
+        image_commit=str(values["image_commit"][0] or "").strip() or None,
         osdf_root=_resolve_osdf_root(values["osdf_root"][0], values["chtc_user"][0], chtc_users),
     )
 

@@ -24,6 +24,10 @@ docker_host = "auto"
 platform = "linux/amd64"
 
 # Pick your user in bench.local.toml: [chtc] chtc_user = "<name>"
+[chtc]
+# radio-bench commit the cluster containers were built from; update after each build.
+image_commit = "32859ad"
+
 [chtc.users.preshanth]
 osdf_root = "osdf:///path-facility/data/preshanth.jagannathan"
 
