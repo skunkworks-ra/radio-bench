@@ -26,7 +26,7 @@ platform = "linux/amd64"
 # Pick your user in bench.local.toml: [chtc] chtc_user = "<name>"
 [chtc]
 # radio-bench commit the cluster containers were built from; update after each build.
-image_commit = "fd6b2c2"
+image_commit = "592cba1"
 
 [chtc.users.preshanth]
 osdf_root = "osdf:///path-facility/data/preshanth.jagannathan"

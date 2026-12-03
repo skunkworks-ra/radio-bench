@@ -9,7 +9,7 @@ should_transfer_files = YES
 when_to_transfer_output = ON_EXIT
 transfer_input_files = {{transfer_input_files}}
 {{encrypt_input_line}}transfer_output_files = out/agent_result.tar.gz, ws_handoff.tar.zst
-transfer_output_remaps = "ws_handoff.tar.zst={{handoff_osdf_url}}"
+transfer_output_remaps = "agent_result.tar.gz=agent_result_$(Cluster)_$(Process).tar.gz;ws_handoff.tar.zst={{handoff_osdf_url}}"
 
 output = {{stdout_file}}
 error = {{stderr_file}}
@@ -25,4 +25,4 @@ request_disk = {{request_disk}}
 max_retries = 0
 periodic_release = (JobStatus == 5) && (HoldReasonCode == 13) && ((NumJobStarts ?: 0) == 0) && ((NumHolds ?: 0) < 3) && ((time() - EnteredCurrentStatus) > (60 * (NumHolds ?: 1)))
 
-queue 1
+queue {{runs}}

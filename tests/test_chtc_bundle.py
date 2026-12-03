@@ -1245,3 +1245,15 @@ def test_early_failures_still_write_outputs_and_ifreq_is_40_bytes(
     assert struct.calcsize("16sH22x") == 40
     assert "16sH22x" in run_ep_verifier._OFFLINE_NETNS_LAUNCHER_CODE
     assert "16sH14x" not in run_ep_verifier._OFFLINE_NETNS_LAUNCHER_CODE
+
+
+def test_agent_sub_runs_do_not_overwrite_each_other() -> None:
+    url = "osdf:///x/handoff_$(Cluster)_$(Process).tar.zst"
+    text = chtc_bundle.render_agent_sub(container_image="a.sif", handoff_osdf_url=url, runs=6)
+    assert text.rstrip().endswith("queue 6")
+    for want in ("agent_result_$(Cluster)_$(Process).tar.gz", "agent_$(Cluster)_$(Process).out"):
+        assert want in text
+    with pytest.raises(ValueError, match="Process"):
+        chtc_bundle.render_agent_sub(container_image="a.sif", handoff_osdf_url="osdf:///x", runs=2)
+    with pytest.raises(ValueError, match="at least 1"):
+        chtc_bundle.render_agent_sub(container_image="a.sif", handoff_osdf_url=url, runs=0)

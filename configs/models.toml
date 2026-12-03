@@ -43,7 +43,7 @@ base_url = "https://ellm.nrp-nautilus.io/v1"
 api_key_env = "NRP_API_KEY"
 opencode_version = "1.19.5"
 thinking_levels = ["default"]
-context_window_tokens = 131072
+context_window_tokens = 1048576
 disable_web_search = true
 pricing = { input_per_mtok = 1.00, output_per_mtok = 3.20, cache_read_per_mtok = 0.20, cache_write_5m_per_mtok = 1.00, cache_write_1h_per_mtok = 1.00 }
 
@@ -72,6 +72,64 @@ thinking_levels = ["default"]
 context_window_tokens = 131072
 disable_web_search = true
 pricing = { input_per_mtok = 0.60, output_per_mtok = 3.00, cache_read_per_mtok = 0.10, cache_write_5m_per_mtok = 0.60, cache_write_1h_per_mtok = 0.60 }
+
+[models.nrp_deepseek_v4_flash]
+harness = "opencode"
+model_name = "nrp/deepseek-v4-flash"
+api_format = "openai_chat_completions"
+base_url = "https://ellm.nrp-nautilus.io/v1"
+api_key_env = "NRP_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 1048576
+disable_web_search = true
+
+[models.nrp_minimax]
+harness = "opencode"
+model_name = "nrp/minimax"
+api_format = "openai_chat_completions"
+base_url = "https://ellm.nrp-nautilus.io/v1"
+api_key_env = "NRP_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 1048576
+disable_web_search = true
+
+[models.nrp_qwen3]
+harness = "opencode"
+model_name = "nrp/qwen3"
+api_format = "openai_chat_completions"
+base_url = "https://ellm.nrp-nautilus.io/v1"
+api_key_env = "NRP_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 1000000
+disable_web_search = true
+
+[models.jetstream_qwen_3_8_27b]
+harness = "opencode"
+model_name = "jetstream/qwen-3.8-27b"
+api_format = "openai_chat_completions"
+base_url = "https://llm.jetstream-cloud.org/api/v1"
+api_key_env = "JETSTREAM_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 262144
+disable_web_search = true
+
+[models.tejas_minimax_m3]
+harness = "opencode"
+model_name = "tejas/MiniMax-M3"
+api_format = "openai_chat_completions"
+base_url = "https://ai.tejas.tacc.utexas.edu/v1"
+api_key_env = "TACC_API_KEY"
+opencode_version = "1.19.5"
+thinking_levels = ["default"]
+context_window_tokens = 1048576
+max_output_tokens = 16384
+disable_web_search = true
+aliases = ["MiniMax-M3", "tejas/MiniMax-M3"]
+pricing = { input_per_mtok = 0.30, output_per_mtok = 1.20, cache_read_per_mtok = 0.03, cache_write_5m_per_mtok = 0.30, cache_write_1h_per_mtok = 0.30 }
 
 [models.local_llama_qwen]
 harness = "opencode"

@@ -424,14 +424,19 @@ def render_agent_sub(
     variant: str | None = None,
     context_window: int | None = None,
     max_output_tokens: int | None = None,
+    runs: int = 1,
     smoke: bool = False,
-    stdout_file: str = "agent.out",
-    stderr_file: str = "agent.err",
+    stdout_file: str = "agent_$(Cluster)_$(Process).out",
+    stderr_file: str = "agent_$(Cluster)_$(Process).err",
     out_path: Path | None = None,
 ) -> str:
     """Render HTCondor submit file for Job 1 (Agent)."""
+    if runs < 1:
+        raise ValueError("--runs must be at least 1")
     if handoff_osdf_url is None:
         handoff_osdf_url = default_handoff_url()
+    if runs > 1 and "$(Process)" not in handoff_osdf_url:
+        raise ValueError("--runs above 1 needs $(Process) in --handoff-osdf-url")
     inputs: list[str] = ["run_ep_agent.py"]
     arg_parts: list[str] = ["-I", "run_ep_agent.py"]
 
@@ -481,6 +486,7 @@ def render_agent_sub(
             "arguments": " ".join(arg_parts),
             "transfer_input_files": ", ".join(inputs),
             "encrypt_input_line": encrypt_line,
+            "runs": str(int(runs)),
             "handoff_osdf_url": handoff_osdf_url,
             "stdout_file": stdout_file,
             "stderr_file": stderr_file,
@@ -1075,6 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--variant", type=str, default=None)
     p_agent.add_argument("--context-window", type=int, default=None)
     p_agent.add_argument("--max-output-tokens", type=int, default=None)
+    p_agent.add_argument("--runs", type=int, default=1, help="Copies of this run in one job file.")
     p_agent.add_argument("--smoke", action="store_true")
 
     p_ver = sub.add_parser(
@@ -1155,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
             variant=args.variant,
             context_window=args.context_window or model.get("context_window"),
             max_output_tokens=args.max_output_tokens or model.get("max_output_tokens"),
+            runs=args.runs,
             smoke=bool(args.smoke),
             out_path=args.out,
         )

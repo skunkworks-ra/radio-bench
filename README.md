@@ -55,6 +55,74 @@ pixi run oracle-3c391
 pixi run analyze <harbor_job_dir>
 ```
 
+## Running on the PATh cluster
+
+Branch `chtc-ep-runner`. Jobs start from `ap1.facility.path-cc.io`.
+
+### 1. Keys (private)
+
+Keys live only on `ap1`, in your home folder. Never put a key in this repo, a `.toml` file, a job file, or `/path-facility`.
+
+```bash
+mkdir -p -m 700 ~/.radio-bench
+(umask 077; read -rsp "Key: " k; printf %s "$k" > ~/.radio-bench/nrp.key)
+```
+
+Repeat for each server. The file name comes from the model's `api_key_env`:
+
+| Server | Key file | `api_key_env` |
+|---|---|---|
+| NRP | `nrp.key` | `NRP_API_KEY` |
+| Jetstream | `jetstream.key` | `JETSTREAM_API_KEY` |
+| TACC | `tacc.key` | `TACC_API_KEY` |
+
+`ls -l ~/.radio-bench` should show `-rw-------` for every key. In the folder you submit from, make a link, not a copy: `ln -s ~/.radio-bench/nrp.key nrp.key`. HTCondor encrypts the key while sending it. The job reads it, deletes its copy, and keeps it away from the model.
+
+### 2. Config files
+
+| File | In git? | What goes in it |
+|---|---|---|
+| `bench.toml` | yes | Users (`[chtc.users.<name>]`, storage folder), packs, container version (`image_commit`) |
+| `bench.local.toml` | no | Your settings, at least the lines below |
+| `configs/models.toml` | yes | Models: server address, key name, memory size |
+| `models.local.toml` | no | Your own model changes, if any |
+
+Smallest `bench.local.toml` (use your own user name from `bench.toml`):
+
+```toml
+[chtc]
+chtc_user = "krishna"
+```
+
+Your containers are read from your own storage folder, so build them once with `render-build-sub` (step 3). After any container change, rebuild and set `image_commit` to the commit you built from. The scripts stop if they do not match.
+
+### 3. Run
+
+```bash
+B="pixi run python scripts/chtc/chtc_bundle.py"
+$B render-build-sub --pack ra_7bbee6c --out build.sub        # containers, about 3 minutes
+$B pack <task_dir> --out-dir <run_dir>                       # task files; tests_bundle has the answers
+$B render-agent-sub --task-dir <task_dir> --model nrp_qwen3 --runs 6 --out <run_dir>/nrp_qwen3.sub
+```
+
+Name each job file after its model. Copy the job files, `scripts/chtc/run_ep_agent.py` and `task_bundle.tar.gz` to one folder in your home on `ap1`. Do not copy `tests_bundle.tar.gz` there by hand. Link the key and run `condor_submit nrp_qwen3.sub`. Each run saves its own `agent_result_<cluster>_<process>.tar.gz`. Then grade with `render-verifier-sub --handoff-osdf-url <file>` and collect with `import`.
+
+### 4. Runs per model
+
+For `s1_inspect__11_full`. Request limits are per person, from the NRP fair use page (last updated 2026-11-12). "Fits text limit" is our estimate: all open requests together should use at most 35% of the model's memory, and one request reached 52,808 tokens in job `1392143`.
+
+| Model | Server | Request limit | Fits text limit | Runs |
+|---|---|---|---|---|
+| `nrp_glm5` | NRP | 2 | 6 | 2 |
+| `nrp_deepseek_v4_flash` | NRP | 16 | 6 | 6 |
+| `nrp_minimax` | NRP | 8 | 6 | 6 |
+| `nrp_qwen3` | NRP | 16 | 6 | 6 |
+| `jetstream_muse_glimmer` | Jetstream | none listed | none listed | 6 |
+| `jetstream_qwen_3_8_27b` | Jetstream | none listed | none listed | 6 |
+| `tejas_minimax_m3` | TACC | unknown | unknown | 6 |
+
+NRP also allows at most 48,000 output tokens per minute per key and model. Bigger tasks send more text, so work the numbers out again. Models with no `pricing` in `configs/models.toml` show a cost of 0, which means not priced, not free. Do not go over NRP's limits: other people share those servers.
+
 ## Repository Layout
 
 - `images/`: Containerfiles (`agent-base`, `mcp-sidecar`, `verifier`), `serve_mcp_sidecar.py`, and `build_images.sh`.
