@@ -170,6 +170,14 @@ def read_task_settings(task_dir: Path) -> dict[str, Any]:
     }
 
 
+def key_file_name(api_key_env: str) -> str:
+    """JETSTREAM_API_KEY -> jetstream.key, NRP_API_KEY -> nrp.key, TACC_API_KEY -> tacc.key."""
+    stem = api_key_env.lower().removesuffix("_api_key")
+    if not re.fullmatch(r"[a-z0-9_]+", stem):
+        raise ValueError(f"Cannot name a key file for {api_key_env!r}; pass --key-file")
+    return f"{stem}.key"
+
+
 def check_agent_image(container_image: str, task: dict[str, Any]) -> None:
     """The radio-analyst version must match; an older radio-bench build may be named by hand."""
     got = Path(urllib.parse.urlsplit(container_image).path).name
@@ -378,9 +386,9 @@ def validate_submit_text(text: str) -> None:
         stripped = line.strip()
         if re.match(r"^log\s*=", stripped, re.IGNORECASE):
             raise ValueError(f"Submit file must omit 'log =' directive: {stripped!r}")
-        if stripped.startswith("transfer_output_files") and "out/" in stripped:
+        if stripped.startswith("transfer_output_files") and re.search(r"\bout/?\s*(,|$)", stripped):
             raise ValueError(
-                f"transfer_output_files must not have trailing slash on out: {stripped!r}"
+                f"transfer_output_files must name single files, not the out folder: {stripped!r}"
             )
     if '+DESIRED_Sites = "WISC-PATH"' not in text:
         raise ValueError('Submit file missing +DESIRED_Sites = "WISC-PATH"')
@@ -425,7 +433,7 @@ def render_agent_sub(
     if handoff_osdf_url is None:
         handoff_osdf_url = default_handoff_url()
     inputs: list[str] = ["run_ep_agent.py"]
-    arg_parts: list[str] = ["run_ep_agent.py"]
+    arg_parts: list[str] = ["-I", "run_ep_agent.py"]
 
     if smoke:
         arg_parts.append("--smoke")
@@ -503,6 +511,7 @@ def render_verifier_sub(
     """Render HTCondor submit file for Job 2 (Offline Verifier)."""
     inputs: list[str] = ["run_ep_verifier.py"]
     arg_parts: list[str] = [
+        "-I",
         "run_ep_verifier.py",
         "--handoff-tar",
         Path(urllib.parse.urlsplit(handoff_osdf_url).path).name,
@@ -1054,7 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--base-url", type=str, default=None)
     p_agent.add_argument("--api-key-env", type=str, default=None)
     p_agent.add_argument("--api-format", type=str, default=None)
-    p_agent.add_argument("--key-file", type=str, default="jetstream.key")
+    p_agent.add_argument("--key-file", type=str, default=None, help="Default: <provider>.key.")
     p_agent.add_argument("--no-key-file", action="store_true")
     p_agent.add_argument("--task-tar", type=str, default="task_bundle.tar.gz")
     p_agent.add_argument("--data-osdf-url", type=str, default=None)
@@ -1133,7 +1142,9 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url or model.get("base_url", DEFAULT_BASE_URL),
             api_key_env=args.api_key_env or model.get("api_key_env", DEFAULT_API_KEY_ENV),
             api_format=args.api_format or model.get("api_format", DEFAULT_API_FORMAT),
-            key_file=None if args.no_key_file else args.key_file,
+            key_file=None
+            if args.no_key_file or args.smoke
+            else args.key_file or key_file_name(args.api_key_env or model["api_key_env"]),
             task_tar=args.task_tar,
             data_osdf_url=args.data_osdf_url,
             handoff_osdf_url=args.handoff_osdf_url,

@@ -318,14 +318,13 @@ def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
     assert "HoldReasonCode == 13" in agent_sub
     assert "(NumJobStarts ?: 0) == 0" in agent_sub
     assert "log =" not in agent_sub
-    assert "out/" not in agent_sub
     assert "/home/" not in agent_sub
     assert '+DESIRED_Sites = "WISC-PATH"' in agent_sub
     assert 'requirements = (GLIDEIN_Site == "WISC-PATH")' in agent_sub
     assert '+JobDurationCategory = "Medium"' in agent_sub
     assert "max_retries = 0" in agent_sub
     assert "encrypt_input_files = jetstream.key" in agent_sub
-    assert "transfer_output_files = out, ws_handoff.tar.zst" in agent_sub
+    assert "transfer_output_files = out/agent_result.tar.gz, ws_handoff.tar.zst" in agent_sub
     assert (
         "osdf:///path-facility/data/test.user/data/outputs/radio-bench/handoff/handoff_$(Cluster)_$(Process).tar.zst"
         in agent_sub
@@ -366,8 +365,7 @@ def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
     assert "HoldReasonCode == 12" not in verifier_sub
     assert "HoldReasonCode == 13" in verifier_sub
     assert "log =" not in verifier_sub
-    assert "transfer_output_files = out\n" in verifier_sub
-    assert "out/" not in verifier_sub
+    assert "transfer_output_files = out/verifier_result.tar.gz\n" in verifier_sub
     assert "/home/" not in verifier_sub
     assert handoff_url in verifier_sub
 
@@ -376,10 +374,10 @@ def test_submit_template_rendering_hygiene(tmp_path: Path) -> None:
         chtc_bundle.validate_submit_text(agent_sub + "\n# HoldReasonCode == 12\n")
     with pytest.raises(ValueError, match="log ="):
         chtc_bundle.validate_submit_text(agent_sub + "\nlog = job.log\n")
-    with pytest.raises(ValueError, match="trailing slash"):
+    with pytest.raises(ValueError, match="single files"):
         chtc_bundle.validate_submit_text(
             agent_sub.replace(
-                "transfer_output_files = out, ws_handoff.tar.zst",
+                "transfer_output_files = out/agent_result.tar.gz, ws_handoff.tar.zst",
                 "transfer_output_files = out/, ws_handoff.tar.zst",
             )
         )
@@ -697,9 +695,13 @@ def test_wal_checkpoint_key_unlink_and_verifier_helpers(
     conn.commit()
     conn.close()
 
-    ckpt = run_ep_agent._checkpoint_opencode_db(db_path)
-    assert ckpt["db_exists"] is True
-    assert ckpt["checkpointed"] is True
+    ck = subprocess.run(
+        [sys.executable, "-I", "-c", run_ep_agent._CHECKPOINT_CODE, str(db_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ck.stdout.startswith("(0,")
 
     # Key file is immediately unlinked and never leaked to os.environ or out/agent_result.tar.gz
     # even when task_bundle.tar.gz is missing and main() crashes early.
@@ -963,6 +965,139 @@ def test_image_commit_outlives_head_but_not_content_changes(
         monkeypatch.setenv("RADIO_BENCH_IMAGE_COMMIT", bad)
         with pytest.raises(ValueError, match=msg):
             chtc_bundle.verifier_image_name()
+
+
+def test_each_provider_gets_only_its_own_key_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _committed_models: None,
+) -> None:
+    monkeypatch.setenv("TACC_BASE_URL", "https://tacc.example/v1")
+    task_dir = _make_compiled_task(tmp_path)
+    names = {"muse-glimmer": "jetstream.key", "nrp_glm5": "nrp.key", "tacc_kimi": "tacc.key"}
+    for model, key in names.items():
+        cmd = ["render-agent-sub", "--task-dir", str(task_dir), "--model", model]
+        assert chtc_bundle.main(cmd) == 0
+        sub = capsys.readouterr().out
+        assert f"--key-file {key} " in sub and f"encrypt_input_files = {key}\n" in sub
+        assert not [k for k in names.values() if k != key and k in sub]
+
+
+def test_relay_holds_key_and_allows_one_path(tmp_path_factory: pytest.TempPathFactory) -> None:
+    import http.client
+    import http.server
+    import socket
+    import threading
+
+    key = "sk-real-secret-777"
+    seen: list[tuple[str, str]] = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append((self.path, self.headers["Authorization"]))
+            self.send_response(429)
+            self.send_header("Retry-After", "7")
+            self.end_headers()
+            for part in (b"bad key sk-real-", b"secret-777 end"):  # key split across chunks
+                self.wfile.write(part)
+                self.wfile.flush()
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    sock = tmp_path_factory.mktemp("s") / "l"
+    server, prefix = run_ep_agent._start_llm_relay(
+        sock,
+        base_url=f"http://127.0.0.1:{up.server_port}/api/v1",
+        api_key=key,
+        api_format="openai_chat_completions",
+        model_id="muse-glimmer",
+    )
+
+    def call(
+        method: str, path: str, model: str = "muse-glimmer"
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("x")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(str(sock))
+        body = json.dumps({"model": model})
+        conn.request(method, path, body=body, headers={"Authorization": "Bearer held-by-relay"})
+        r = conn.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+
+    try:
+        status, headers, body = call("POST", f"{prefix}/chat/completions")
+        assert status == 429 and headers["Retry-After"] == "7"
+        assert body == b"bad key [redacted] end"
+        assert seen == [("/api/v1/chat/completions", f"Bearer {key}")]
+        for method, path in (
+            ("GET", f"{prefix}/models"),
+            ("POST", f"{prefix}/files"),
+            ("POST", "http://evil.example/api/v1/other"),
+        ):
+            assert call(method, path)[0] == 403
+        assert call("POST", f"{prefix}/chat/completions", model="bigger-model")[0] == 403
+        assert len(seen) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        up.shutdown()
+
+
+def test_saved_logs_skip_links_planted_by_the_model(tmp_path: Path) -> None:
+    secret = tmp_path / "token.txt"
+    secret.write_text("storage-pass", encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("ok", encoding="utf-8")
+    (ws / "link.txt").symlink_to(secret)
+    (ws / "dirlink").symlink_to(tmp_path)
+    copied = run_ep_agent._collect_lightweight_workspace_logs(ws, tmp_path / "out")
+    assert copied == ["notes.txt"]
+
+
+def test_model_area_sees_only_its_folders(tmp_path: Path) -> None:
+    """Runs the real locked area: no internet, no job folder, no swapping of its own folders."""
+    probe = ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--net", "--fork"]
+    if subprocess.run([*probe, "true"], capture_output=True, check=False).returncode != 0:
+        pytest.skip("namespaces not available here")
+    scratch = tmp_path / "j"
+    for d in ("workspace", "s", ".condor_creds", "out"):
+        (scratch / d).mkdir(parents=True)
+    (scratch / ".condor_creds" / "t.use").write_text("storage-pass", encoding="utf-8")
+    ws = scratch / "workspace"
+    code = (
+        "import os, socket\n"
+        f"print('FILES', sorted(os.listdir({str(scratch)!r})))\n"
+        "for label, act in (\n"
+        f"    ('SWAP', lambda: os.rename({str(ws)!r}, {str(scratch / 'x')!r})),\n"
+        f"    ('RO', lambda: open({str(scratch / 's' / 'f')!r}, 'w')),\n"
+        "    ('NET', lambda: socket.create_connection(('1.1.1.1', 443), 3)),\n"
+        "):\n"
+        "    try:\n        act(); print(label, 'ALLOWED')\n"
+        "    except OSError as e:\n        print(label, 'blocked')\n"
+        f"open({str(scratch / 'ast.py')!r}, 'w').write('planted')\n"
+        "open('made.txt', 'w').write('ok'); print(os.getcwd())\n"
+    )
+    rc, timed_out, out = run_ep_agent._run_in_two_level_sandbox(
+        [sys.executable, "-I", "-c", code],
+        cwd=ws,
+        env=dict(os.environ),
+        timeout_sec=30.0,
+        log_path=None,
+        mask_dir=tmp_path / "none",
+        view={"scratch": str(scratch), "binds": [[str(ws), False], [str(scratch / "s"), True]]},
+    )
+    assert (rc, timed_out) == (0, False), out
+    assert "FILES ['s', 'workspace']" in out
+    for label in ("SWAP", "RO", "NET"):
+        assert f"{label} blocked" in out
+    assert str(ws) in out and (ws / "made.txt").read_text() == "ok"
+    assert not (scratch / "ast.py").exists()
 
 
 def test_version_mismatch_stops_run() -> None:

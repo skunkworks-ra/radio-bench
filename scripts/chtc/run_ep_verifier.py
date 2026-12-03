@@ -288,6 +288,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     # Always create out/ first so HTCondor transfer_output_files never holds on early crash.
     os.makedirs("out", exist_ok=True)
+    Path("out/verifier_result.tar.gz").touch()
     started_at = _utc_now_iso()
     args = parse_args(argv)
 

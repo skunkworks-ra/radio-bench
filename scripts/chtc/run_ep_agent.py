@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
+import http.server
 import json
 import os
 import re
 import shutil
 import signal
 import socket
-import sqlite3
+import socketserver
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -24,6 +27,7 @@ import time
 import tomllib
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +35,7 @@ from typing import Any
 
 TOOL_ARMS = frozenset({"10_tools", "11_full", "11_orchestrated"})
 OPENCODE_MCP_TIMEOUT_MS = 1_200_000
+MAX_RELAY_BODY_BYTES = 64 * 1024 * 1024
 DEFAULT_BASE_URL = "https://llm.jetstream-cloud.org/api/v1"
 DEFAULT_MODEL = "jetstream/muse-glimmer"
 DEFAULT_API_KEY_ENV = "JETSTREAM_API_KEY"
@@ -101,29 +106,114 @@ _MAX_WORKSPACE_LOG_BYTES = 2 * 1024 * 1024
 # (locking the /opt/mcp mount with MNT_LOCKED), runs the target command as PID 2, forwards SIGTERM
 # on timeout or control-pipe EOF, and exits so the kernel reaps all detached children in the PID ns.
 _PID1_REAPER_CODE = r"""
+import fcntl
 import json
 import os
 import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 cfg = json.loads(sys.argv[1])
 orig_uid = int(cfg["orig_uid"])
 orig_gid = int(cfg["orig_gid"])
-mask_dir = cfg.get("mask_dir")
+mask_dirs = [cfg.get("mask_dir"), *(cfg.get("extra_mask_dirs") or [])]
+bridges = cfg.get("bridges") or []
 ctrl_fd = cfg.get("ctrl_fd")
 timeout_sec = cfg.get("timeout_sec")
 child_cmd = list(cfg["cmd"])
 child_cwd = cfg.get("cwd")
 use_level2_unshare = bool(cfg.get("use_level2_unshare", True))
 
-if mask_dir and os.path.isdir(mask_dir):
-    subprocess.run(
-        ["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0555", "tmpfs", mask_dir],
-        check=True,
-    )
+for mask_dir in mask_dirs:
+    if mask_dir and os.path.isdir(mask_dir):
+        subprocess.run(
+            ["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0555", "tmpfs", mask_dir],
+            check=True,
+        )
+
+
+view = cfg.get("view")
+if view:
+    scratch = view["scratch"]
+    stage = os.path.join(scratch, ".view")
+    os.makedirs(stage, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=16m,mode=0755", "tmpfs", stage], check=True)
+    for path, read_only in view["binds"]:
+        target = os.path.join(stage, os.path.relpath(path, scratch))
+        os.makedirs(target, exist_ok=True)
+        subprocess.run(["mount", "--bind", path, target], check=True)
+        if read_only:
+            subprocess.run(["mount", "-o", "remount,bind,ro", target], check=True)
+    subprocess.run(["mount", "--rbind", stage, scratch], check=True)
+
+
+def _pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _bridge(tcp, target):
+    up = socket.socket(socket.AF_INET if isinstance(target, int) else socket.AF_UNIX)
+    try:
+        up.connect(("127.0.0.1", target) if isinstance(target, int) else target)
+    except OSError:
+        tcp.close()
+        up.close()
+        return
+    back = threading.Thread(target=_pipe, args=(up, tcp), daemon=True)
+    back.start()
+    _pipe(tcp, up)
+    back.join()
+    tcp.close()
+    up.close()
+
+
+def _forward(listener, target):
+    while True:
+        try:
+            conn, _ = listener.accept()
+            threading.Thread(target=_bridge, args=(conn, target), daemon=True).start()
+        except (OSError, RuntimeError):
+            time.sleep(0.2)
+
+
+if cfg.get("isolate_net"):
+    # New network namespace: only loopback, plus listed ports carried over file sockets.
+    ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ifr = fcntl.ioctl(ctl, 0x8913, struct.pack("16sH22x", b"lo", 0))
+    flags = struct.unpack("16sH22x", ifr)[1]
+    fcntl.ioctl(ctl, 0x8914, struct.pack("16sH22x", b"lo", flags | 1))
+    ctl.close()
+    for port, upstream_path in bridges:
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", int(port)))
+        listener.listen(64)
+        threading.Thread(target=_forward, args=(listener, upstream_path), daemon=True).start()
+
+
+for path, port in cfg.get("serve") or []:
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    os.chmod(path, 0o600)
+    listener.listen(64)
+    threading.Thread(target=_forward, args=(listener, int(port)), daemon=True).start()
 
 if use_level2_unshare:
     launch_cmd = [
@@ -218,9 +308,11 @@ while True:
 """
 
 _SMOKE_SANDBOX_CHECK_CODE = r"""
+import errno
 import importlib
 import json
 import os
+import socket
 import subprocess
 import sys
 
@@ -260,6 +352,16 @@ if os.path.isdir(mask_dir):
 else:
     result["mnt_locked_ok"] = True
 
+result["internet_blocked"] = False
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=5).close()
+except OSError as exc:
+    result["internet_blocked"] = exc.errno == errno.ENETUNREACH
+result["job_folder"] = sorted(os.listdir(os.path.dirname(os.getcwd())))
+result["job_folder_hidden"] = not {"out", "run_ep_agent.py", ".condor_creds"} & set(
+    result["job_folder"]
+)
+result["tokens_hidden"] = all(not os.path.isdir(d) or not os.listdir(d) for d in sys.argv[3:])
 try:
     importlib.import_module("ms_inspect")
     result["ms_inspect_blocked"] = False
@@ -794,29 +896,41 @@ def _allocate_free_ports(count: int = 3) -> list[int]:
                 sock.close()
 
 
-def _wait_for_tcp_ports(
-    ports: list[int],
-    *,
-    sidecar_proc: subprocess.Popen[bytes] | None = None,
-    timeout_sec: float = 30.0,
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: Path, timeout: float) -> None:
+        super().__init__("127.0.0.1", timeout=timeout)
+        self._path = str(path)
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
+
+
+def _wait_for_sockets(
+    paths: list[Path], *, sidecar_proc: subprocess.Popen[bytes], timeout_sec: float
 ) -> None:
+    """Wait until every tool server answers HTTP through its file socket."""
     deadline = time.monotonic() + timeout_sec
-    remaining = set(ports)
+    remaining = set(paths)
     while remaining and time.monotonic() < deadline:
-        if sidecar_proc is not None:
-            rc = sidecar_proc.poll()
-            if rc is not None:
-                raise RuntimeError(f"MCP sidecar exited prematurely with rc={rc}")
-        for port in list(remaining):
+        rc = sidecar_proc.poll()
+        if rc is not None:
+            raise RuntimeError(f"MCP sidecar exited prematurely with rc={rc}")
+        for path in list(remaining):
+            conn = _UnixHTTPConnection(path, timeout=2.0)
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                    remaining.discard(port)
-            except OSError:
+                conn.request("GET", "/")
+                conn.getresponse().read()
+                remaining.discard(path)
+            except (OSError, http.client.HTTPException):
                 pass
+            finally:
+                conn.close()
         if remaining:
             time.sleep(0.2)
     if remaining:
-        raise TimeoutError(f"Timed out waiting for MCP ports {sorted(remaining)} on 127.0.0.1")
+        raise TimeoutError(f"Timed out waiting for tool servers {sorted(map(str, remaining))}")
 
 
 def _build_opencode_config(
@@ -878,24 +992,11 @@ def _build_opencode_config(
     return config
 
 
-def _checkpoint_opencode_db(db_path: Path) -> dict[str, Any]:
-    info: dict[str, Any] = {"db_exists": db_path.is_file(), "checkpointed": False}
-    if not db_path.is_file():
-        return info
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=10.0)
-        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        conn.commit()
-        info["checkpointed"] = True
-        info["wal_result"] = list(row) if row is not None else None
-    except sqlite3.Error as exc:
-        info["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        if conn is not None:
-            with contextlib.suppress(sqlite3.Error):
-                conn.close()
-    return info
+_CHECKPOINT_CODE = (
+    "import sqlite3, sys\n"
+    "c = sqlite3.connect(sys.argv[1], timeout=10.0)\n"
+    "print(c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone())\n"
+)
 
 
 def _resolve_opencode_binary(env: dict[str, str]) -> str:
@@ -936,6 +1037,179 @@ def _detect_opencode_version(opencode_bin: str, env: dict[str, str]) -> str:
     return DEFAULT_OPENCODE_VERSION
 
 
+def _sandbox_command(cfg: dict[str, Any]) -> list[str]:
+    """Own mount, process and network area; storage tokens masked.
+
+    `-I` keeps Python from importing files the model left in the workspace.
+    """
+    full = {
+        "orig_uid": os.getuid(),
+        "orig_gid": os.getgid(),
+        "extra_mask_dirs": _credential_dirs(),
+        "isolate_net": True,
+        **cfg,
+    }
+    return [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--pid",
+        "--net",
+        "--fork",
+        "--kill-child",
+        "--mount-proc",
+        "--",
+        sys.executable,
+        "-I",
+        "-c",
+        _PID1_REAPER_CODE,
+        json.dumps(full),
+    ]
+
+
+def _credential_dirs() -> list[str]:
+    """HTCondor puts storage tokens in these folders; the model must not see them."""
+    dirs = {os.environ.get("_CONDOR_CREDS", "").strip()}
+    scratch = Path(os.environ.get("_CONDOR_SCRATCH_DIR") or ".").resolve()
+    for root in (scratch, scratch.parent):
+        dirs.update(str(p) for p in root.glob(".condor_creds*") if p.is_dir())
+    creds = os.environ.get("_CONDOR_CREDS", "").strip()
+    if creds and not os.path.isdir(creds):
+        raise RuntimeError("_CONDOR_CREDS is set but its folder cannot be masked")
+    return sorted(d for d in dirs if d and os.path.isdir(d))
+
+
+class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+def _start_unix_server(path: Path, handler: type) -> _UnixServer:
+    server = _UnixServer(str(path), handler)
+    path.chmod(0o600)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _start_llm_relay(
+    path: Path, *, base_url: str, api_key: str, api_format: str, model_id: str
+) -> tuple[_UnixServer, str]:
+    """Hold the API key outside the sandbox. Only the one chat path is passed on.
+
+    Returns the server and the URL path prefix the model side must use.
+    """
+    parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+    prefix = parsed.path
+    anthropic = api_format == "anthropic_messages"
+    allowed = prefix + ("/messages" if anthropic else "/chat/completions")
+    drop = {
+        *("authorization", "x-api-key", "host", "connection", "content-length"),
+        *("transfer-encoding", "keep-alive", "accept-encoding", "proxy-authorization"),
+    }
+    allowed_headers = {
+        "content-type",
+        "accept",
+        "user-agent",
+        "anthropic-version",
+        "anthropic-beta",
+    }
+    secret = api_key.encode()
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "sandbox"
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def _fail(self, status: int, message: str) -> None:
+            body = json.dumps({"error": {"message": message}}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def do_GET(self) -> None:
+            self._fail(403, "not allowed")
+
+        def do_POST(self) -> None:
+            if urllib.parse.urlsplit(self.path).path != allowed:
+                self._fail(403, "not allowed")
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "")
+            except ValueError:
+                self._fail(411, "Content-Length required")
+                return
+            if not 0 < length <= MAX_RELAY_BODY_BYTES:
+                self._fail(413, "body size not allowed")
+                return
+            body = self.rfile.read(length)
+            try:
+                asked = json.loads(body).get("model")
+            except (ValueError, AttributeError):
+                asked = None
+            if asked != model_id:
+                self._fail(403, "only the benchmark model is allowed")
+                return
+            headers = {k: v for k, v in self.headers.items() if k.lower() in allowed_headers}
+            headers["x-api-key" if anthropic else "Authorization"] = (
+                api_key if anthropic else f"Bearer {api_key}"
+            )
+            headers["Content-Length"] = str(len(body))
+            headers["Accept-Encoding"] = "identity"
+            headers["Connection"] = "close"
+            if parsed.scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    parsed.netloc, timeout=600, context=ssl.create_default_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(parsed.netloc, timeout=600)
+            try:
+                try:
+                    conn.request("POST", allowed, body=body, headers=headers)
+                    resp = conn.getresponse()
+                except (OSError, http.client.HTTPException) as exc:
+                    self._fail(502, f"upstream connection failed: {type(exc).__name__}")
+                    return
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in drop and k.lower() != "set-cookie":
+                        self.send_header(k, v.replace(api_key, "[redacted]"))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                # Redact across chunk edges: hold back a tail that could start the key.
+                held = b""
+                while chunk := resp.read1(8192):
+                    held = (held + chunk).replace(secret, b"[redacted]")
+                    keep = next(
+                        (
+                            n
+                            for n in range(min(len(secret) - 1, len(held)), 0, -1)
+                            if held.endswith(secret[:n])
+                        ),
+                        0,
+                    )
+                    self.wfile.write(held[: len(held) - keep])
+                    self.wfile.flush()
+                    held = held[len(held) - keep :]
+                self.wfile.write(held)
+                self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                self.close_connection = True
+                conn.close()
+
+    return _start_unix_server(path, Relay), prefix
+
+
 def _run_in_two_level_sandbox(
     cmd: list[str],
     *,
@@ -945,6 +1219,8 @@ def _run_in_two_level_sandbox(
     log_path: Path | None,
     mask_dir: Path = DEFAULT_MCP_OPT_DIR,
     append_log: bool = False,
+    bridges: list[tuple[int, str]] | None = None,
+    view: dict[str, Any] | None = None,
 ) -> tuple[int, bool, str]:
     """Run cmd inside the 2-level unshare mount+PID sandbox with PID-1 reaper shim.
 
@@ -954,29 +1230,17 @@ def _run_in_two_level_sandbox(
     os.set_inheritable(ctrl_r, True)
     os.set_inheritable(ctrl_w, False)
 
-    reaper_cfg = {
-        "orig_uid": os.getuid(),
-        "orig_gid": os.getgid(),
-        "mask_dir": str(mask_dir) if mask_dir.is_dir() else None,
-        "ctrl_fd": ctrl_r,
-        "timeout_sec": timeout_sec,
-        "cmd": cmd,
-        "cwd": str(cwd),
-    }
-    outer_cmd = [
-        "unshare",
-        "--user",
-        "--map-root-user",
-        "--mount",
-        "--pid",
-        "--fork",
-        "--mount-proc",
-        "--",
-        sys.executable,
-        "-c",
-        _PID1_REAPER_CODE,
-        json.dumps(reaper_cfg),
-    ]
+    outer_cmd = _sandbox_command(
+        {
+            "mask_dir": str(mask_dir) if mask_dir.is_dir() else None,
+            "bridges": [[int(port), path] for port, path in bridges or []],
+            "view": view,
+            "ctrl_fd": ctrl_r,
+            "timeout_sec": timeout_sec,
+            "cmd": cmd,
+            "cwd": str(cwd),
+        }
+    )
 
     captured_chunks: list[str] = []
     timed_out = False
@@ -1102,6 +1366,8 @@ def _run_opencode_with_resume(
     env: dict[str, str],
     timeout_sec: float,
     log_path: Path,
+    bridges: list[tuple[int, str]] | None = None,
+    view: dict[str, Any] | None = None,
     sleep: Any = time.sleep,
 ) -> tuple[int, bool, int]:
     """Run opencode; on HTTP 429 wait and resume the same session within timeout_sec."""
@@ -1112,6 +1378,8 @@ def _run_opencode_with_resume(
         env=env,
         timeout_sec=timeout_sec,
         log_path=log_path,
+        bridges=bridges,
+        view=view,
     )
     resumes = 0
     while not timed_out and resumes < RATE_LIMIT_MAX_RESUMES:
@@ -1136,12 +1404,14 @@ def _run_opencode_with_resume(
             timeout_sec=max(1.0, deadline - time.monotonic()),
             log_path=log_path,
             append_log=True,
+            bridges=bridges,
+            view=view,
         )
     return rc, timed_out, resumes
 
 
 def _mcp_http_rpc(
-    url: str,
+    sock_path: Path,
     payload: dict[str, Any],
     *,
     session_id: str | None = None,
@@ -1153,19 +1423,16 @@ def _mcp_http_rpc(
     }
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    conn = _UnixHTTPConnection(sock_path, timeout=timeout_sec)
+    try:
+        conn.request("POST", "/mcp", body=json.dumps(payload).encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
         status = int(resp.status)
-        new_sid = (
-            resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id") or session_id
-        )
+        new_sid = resp.headers.get("mcp-session-id") or session_id
         ctype = (resp.headers.get("content-type") or "").lower()
         body_text = resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
 
     if "text/event-stream" in ctype:
         events: list[dict[str, Any]] = []
@@ -1190,10 +1457,9 @@ def _mcp_http_rpc(
     return status, parsed if isinstance(parsed, dict) else {}, new_sid
 
 
-def _probe_mcp_task_spec(inspect_port: int) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{inspect_port}/mcp"
+def _probe_mcp_task_spec(sock_path: Path) -> dict[str, Any]:
     st_init, res_init, sid = _mcp_http_rpc(
-        url,
+        sock_path,
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -1207,12 +1473,12 @@ def _probe_mcp_task_spec(inspect_port: int) -> dict[str, Any]:
     )
     with contextlib.suppress(Exception):
         _mcp_http_rpc(
-            url,
+            sock_path,
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
             session_id=sid,
         )
     st_call, res_call, _ = _mcp_http_rpc(
-        url,
+        sock_path,
         {
             "jsonrpc": "2.0",
             "id": 2,
@@ -1271,6 +1537,8 @@ def _collect_lightweight_workspace_logs(workspace_dir: Path, dst_dir: Path) -> l
                 continue
             if not low.endswith(_LIGHT_LOG_SUFFIXES):
                 continue
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
             try:
                 if fpath.stat().st_size > _MAX_WORKSPACE_LOG_BYTES:
                     continue
@@ -1310,7 +1578,7 @@ def _pack_agent_result(
             oc_db_dir = logs_agent_dir / "opencode" / "xdg-data" / "opencode"
             if oc_db_dir.is_dir():
                 for db_file in sorted(oc_db_dir.glob("opencode.db*")):
-                    if db_file.is_file():
+                    if db_file.is_file() and not db_file.is_symlink():
                         rel = db_file.relative_to(logs_agent_dir)
                         tf.add(db_file, arcname=rel.as_posix())
 
@@ -1334,6 +1602,9 @@ def _start_mcp_sidecar(
     workspace_dir: Path,
     base_env: dict[str, str],
     log_path: Path,
+    sock_dir: Path,
+    view: dict[str, Any],
+    home: Path,
 ) -> tuple[subprocess.Popen[bytes], dict[str, int], Any]:
     ports = _allocate_free_ports(3)
     mcp_ports = {
@@ -1356,16 +1627,31 @@ def _start_mcp_sidecar(
 
     py_bin = str(DEFAULT_CASA_PYTHON) if DEFAULT_CASA_PYTHON.is_file() else sys.executable
     log_fh = log_path.open("wb")
+    # The model can write files these servers read, so they get no internet and no tokens either.
+    sidecar_env["PYTHONSAFEPATH"] = "1"
+    sidecar_env["HOME"] = str(home)  # its own home: the model cannot write there
+    socks = [sock_dir / f"m{i}" for i in range(len(ports))]
     proc = subprocess.Popen(
-        [py_bin, str(DEFAULT_SIDECAR_SCRIPT)],
-        cwd=str(workspace_dir),
+        _sandbox_command(
+            {
+                "serve": [[str(s), p] for s, p in zip(socks, ports, strict=True)],
+                "view": view,
+                "cmd": [py_bin, str(DEFAULT_SIDECAR_SCRIPT)],
+                "cwd": str(workspace_dir),
+            }
+        ),
+        cwd="/",
         env=sidecar_env,
         stdin=subprocess.DEVNULL,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    _wait_for_tcp_ports(ports, sidecar_proc=proc, timeout_sec=30.0)
+    try:
+        _wait_for_sockets(socks, sidecar_proc=proc, timeout_sec=60.0)
+    except BaseException:
+        _stop_sidecar(proc, log_fh)
+        raise
     return proc, mcp_ports, log_fh
 
 
@@ -1435,6 +1721,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     # Always create out/ first so HTCondor transfer_output_files never holds on early crash.
     os.makedirs("out", exist_ok=True)
+    Path("out/agent_result.tar.gz").touch()
+    Path("ws_handoff.tar.zst").touch()
     started_at = _utc_now_iso()
     args = parse_args(argv)
 
@@ -1447,6 +1735,9 @@ def main(argv: list[str] | None = None) -> int:
     mpl_dir = scratch / "mplconfig"
     workspace_dir = scratch / "workspace"
     logs_agent_dir = scratch / "logs" / "agent"
+    sock_dir = scratch / "s"
+    llm_sock_dir = scratch / "l"
+    tool_home = scratch / "tool_home"
     xdg_data = logs_agent_dir / "opencode" / "xdg-data"
     xdg_state = logs_agent_dir / "opencode" / "xdg-state"
     workspace_logs_dir = scratch / "workspace_logs_stage"
@@ -1457,6 +1748,8 @@ def main(argv: list[str] | None = None) -> int:
     sidecar_proc: subprocess.Popen[bytes] | None = None
     sidecar_log_fh: Any = None
     mcp_ports: dict[str, int] | None = None
+    servers: list[_UnixServer] = []
+    model_view: dict[str, Any] | None = None
 
     agent_meta: dict[str, Any] = {
         "started_at": started_at,
@@ -1518,9 +1811,28 @@ def main(argv: list[str] | None = None) -> int:
         (scratch / "out").mkdir(parents=True, exist_ok=True)
         for d in (home_dir, skills_dir, var_tmp, mpl_dir, workspace_dir, xdg_data, xdg_state):
             d.mkdir(parents=True, exist_ok=True)
+        for d in (sock_dir, llm_sock_dir, tool_home):
+            d.mkdir(mode=0o700, exist_ok=True)
+        # What each area may see of the job folder. Everything else in it is hidden.
+        common = [str(workspace_dir), str(var_tmp), str(mpl_dir)]
+        model_view = {
+            "scratch": str(scratch),
+            "binds": [
+                *([d, False] for d in (*common, str(home_dir), str(xdg_data), str(xdg_state))),
+                [str(sock_dir), True],
+                [str(llm_sock_dir), True],
+            ],
+        }
+        tool_view = {
+            "scratch": str(scratch),
+            "binds": [[d, False] for d in (*common, str(tool_home), str(sock_dir))],
+        }
 
         base_env = dict(os.environ)
         base_env.pop(args.api_key_env, None)
+        for name in list(base_env):
+            if name.startswith(("_CONDOR_", "BEARER_TOKEN", "SCITOKEN", "X509_")):
+                base_env.pop(name)
         base_env.update(
             {
                 "HOME": str(home_dir),
@@ -1558,10 +1870,13 @@ def main(argv: list[str] | None = None) -> int:
                     workspace_dir=workspace_dir,
                     base_env=base_env,
                     log_path=logs_agent_dir / "mcp_sidecar.log",
+                    sock_dir=sock_dir,
+                    view=tool_view,
+                    home=tool_home,
                 )
                 agent_meta["mcp_ports"] = mcp_ports
                 checks["mcp_ports_ready"] = True
-                checks["mcp_task_spec"] = _probe_mcp_task_spec(mcp_ports["ms-inspect"])
+                checks["mcp_task_spec"] = _probe_mcp_task_spec(sock_dir / "m0")
             else:
                 checks["mcp_ports_ready"] = None
 
@@ -1573,11 +1888,13 @@ def main(argv: list[str] | None = None) -> int:
                     _SMOKE_SANDBOX_CHECK_CODE,
                     str(DEFAULT_MCP_OPT_DIR),
                     str(os.getuid()),
+                    *_credential_dirs(),
                 ],
                 cwd=workspace_dir,
                 env=base_env,
                 timeout_sec=60.0,
                 log_path=None,
+                view=model_view,
             )
             sb_parsed: dict[str, Any] = {}
             for line in reversed(sb_stdout.splitlines()):
@@ -1600,6 +1917,9 @@ def main(argv: list[str] | None = None) -> int:
                 and bool(sb_parsed.get("mcp_masked"))
                 and bool(sb_parsed.get("ms_inspect_blocked"))
                 and bool(sb_parsed.get("mnt_locked_ok"))
+                and bool(sb_parsed.get("internet_blocked"))
+                and bool(sb_parsed.get("tokens_hidden"))
+                and bool(sb_parsed.get("job_folder_hidden"))
                 and bool(checks["jetstream_tls"].get("tls_ok"))
                 and (checks.get("mcp_task_spec") is None or bool(checks["mcp_task_spec"].get("ok")))
             )
@@ -1754,8 +2074,25 @@ def main(argv: list[str] | None = None) -> int:
                     workspace_dir=workspace_dir,
                     base_env=base_env,
                     log_path=logs_agent_dir / "mcp_sidecar.log",
+                    sock_dir=sock_dir,
+                    view=tool_view,
+                    home=tool_home,
                 )
                 agent_meta["mcp_ports"] = mcp_ports
+
+            # The model gets no key and no internet: only these file-socket bridges.
+            relay_server, relay_prefix = _start_llm_relay(
+                llm_sock_dir / "llm",
+                base_url=args.base_url,
+                api_key=api_key,
+                api_format=args.api_format,
+                model_id=args.model.split("/", 1)[-1],
+            )
+            servers.append(relay_server)
+            relay_port = _allocate_free_ports(1)[0]
+            bridges = [(relay_port, str(llm_sock_dir / "llm"))]
+            for i, port in enumerate((mcp_ports or {}).values()):
+                bridges.append((port, str(sock_dir / f"m{i}")))
 
             # Write ONE merged opencode.json (no opencode.jsonc).
             stale_jsonc = oc_cfg_dir / "opencode.jsonc"
@@ -1763,7 +2100,7 @@ def main(argv: list[str] | None = None) -> int:
                 stale_jsonc.unlink()
             merged_oc_cfg = _build_opencode_config(
                 model_name=args.model,
-                base_url=args.base_url,
+                base_url=f"http://127.0.0.1:{relay_port}{relay_prefix}",
                 api_key_env=args.api_key_env,
                 api_format=args.api_format,
                 context_window=args.context_window,
@@ -1789,9 +2126,10 @@ def main(argv: list[str] | None = None) -> int:
             tail_flags = ["--variant", args.variant] if args.variant else []
             tail_flags += ["--thinking", "--dangerously-skip-permissions"]
 
-            # Pass the secret key ONLY in the subprocess env dict, never in global os.environ.
+            # OpenCode needs some value here; the relay replaces it with the real key.
             opencode_env = dict(base_env)
-            opencode_env[args.api_key_env] = api_key
+            opencode_env[args.api_key_env] = "held-by-relay"
+            opencode_env["PWD"] = str(workspace_dir)  # OpenCode starts where PWD says
             if int(args.max_output_tokens) > 32000:
                 opencode_env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(
                     int(args.max_output_tokens)
@@ -1807,6 +2145,8 @@ def main(argv: list[str] | None = None) -> int:
                 env=opencode_env,
                 timeout_sec=agent_timeout_sec,
                 log_path=opencode_log_path,
+                bridges=bridges,
+                view=model_view,
             )
             agent_meta["agent_execution_finished_at"] = _utc_now_iso()
             agent_meta["opencode_exit_code"] = oc_rc
@@ -1845,8 +2185,25 @@ def main(argv: list[str] | None = None) -> int:
             agent_meta["agent_setup_finished_at"] = agent_meta["finished_at"]
 
         db_path = xdg_data / "opencode" / "opencode.db"
-        agent_meta["wal_checkpoint"] = _checkpoint_opencode_db(db_path)
+        agent_meta["wal_checkpoint"] = {"db_exists": db_path.is_file(), "checkpointed": False}
+        if model_view is not None and db_path.is_file():
+            with contextlib.suppress(Exception):
+                ck_rc, _, ck_out = _run_in_two_level_sandbox(
+                    [sys.executable, "-I", "-c", _CHECKPOINT_CODE, str(db_path)],
+                    cwd=workspace_dir,
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout_sec=30.0,
+                    log_path=None,
+                    view=model_view,
+                )
+                agent_meta["wal_checkpoint"].update(
+                    checkpointed=ck_rc == 0, output=ck_out.strip()[:200]
+                )
         _stop_sidecar(sidecar_proc, sidecar_log_fh)
+        for server in servers:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+                server.server_close()
 
         # Fall back to initial_cwd staging dirs if scratch validation failed before mkdir.
         eff_logs_dir = (
@@ -1873,6 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
             _create_tar_zst(eff_ws_dir, handoff_path, exclude_names={".radio_mcp"})
         except Exception as handoff_exc:
             print(f"[run_ep_agent] failed to write {handoff_path}: {handoff_exc}", file=sys.stderr)
+            rc_out = 1
             with contextlib.suppress(OSError):
                 handoff_path.touch()
 
@@ -1886,6 +2244,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as pack_exc:
             print(f"[run_ep_agent] failed to write {out_tar}: {pack_exc}", file=sys.stderr)
+            rc_out = 1
         for fallback_tmp in (initial_cwd / "out" / "_logs", initial_cwd / "out" / "_empty_ws"):
             if fallback_tmp.exists():
                 shutil.rmtree(fallback_tmp, ignore_errors=True)

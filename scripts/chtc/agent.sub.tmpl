@@ -8,7 +8,7 @@ transfer_executable = false
 should_transfer_files = YES
 when_to_transfer_output = ON_EXIT
 transfer_input_files = {{transfer_input_files}}
-{{encrypt_input_line}}transfer_output_files = out, ws_handoff.tar.zst
+{{encrypt_input_line}}transfer_output_files = out/agent_result.tar.gz, ws_handoff.tar.zst
 transfer_output_remaps = "ws_handoff.tar.zst={{handoff_osdf_url}}"
 
 output = {{stdout_file}}
