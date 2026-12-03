@@ -897,8 +897,8 @@ def _allocate_free_ports(count: int = 3) -> list[int]:
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, path: Path, timeout: float) -> None:
-        super().__init__("127.0.0.1", timeout=timeout)
+    def __init__(self, path: Path, timeout: float, *, port: int | None = None) -> None:
+        super().__init__("127.0.0.1", port=port, timeout=timeout)
         self._path = str(path)
 
     def connect(self) -> None:
@@ -908,21 +908,24 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 
 def _wait_for_sockets(
-    paths: list[Path], *, sidecar_proc: subprocess.Popen[bytes], timeout_sec: float
+    targets: list[tuple[Path, int]],
+    *,
+    sidecar_proc: subprocess.Popen[bytes],
+    timeout_sec: float,
 ) -> None:
     """Wait until every tool server answers HTTP through its file socket."""
     deadline = time.monotonic() + timeout_sec
-    remaining = set(paths)
+    remaining = set(targets)
     while remaining and time.monotonic() < deadline:
         rc = sidecar_proc.poll()
         if rc is not None:
             raise RuntimeError(f"MCP sidecar exited prematurely with rc={rc}")
-        for path in list(remaining):
-            conn = _UnixHTTPConnection(path, timeout=2.0)
+        for path, port in list(remaining):
+            conn = _UnixHTTPConnection(path, timeout=2.0, port=port)
             try:
                 conn.request("GET", "/")
                 conn.getresponse().read()
-                remaining.discard(path)
+                remaining.discard((path, port))
             except (OSError, http.client.HTTPException):
                 pass
             finally:
@@ -930,7 +933,9 @@ def _wait_for_sockets(
         if remaining:
             time.sleep(0.2)
     if remaining:
-        raise TimeoutError(f"Timed out waiting for tool servers {sorted(map(str, remaining))}")
+        raise TimeoutError(
+            f"Timed out waiting for tool servers {sorted(str(p) for p, _ in remaining)}"
+        )
 
 
 def _build_opencode_config(
@@ -1414,6 +1419,7 @@ def _mcp_http_rpc(
     sock_path: Path,
     payload: dict[str, Any],
     *,
+    port: int | None = None,
     session_id: str | None = None,
     timeout_sec: float = 20.0,
 ) -> tuple[int, dict[str, Any], str | None]:
@@ -1423,17 +1429,19 @@ def _mcp_http_rpc(
     }
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-    conn = _UnixHTTPConnection(sock_path, timeout=timeout_sec)
+    conn = _UnixHTTPConnection(sock_path, timeout=timeout_sec, port=port)
     try:
         conn.request("POST", "/mcp", body=json.dumps(payload).encode("utf-8"), headers=headers)
         resp = conn.getresponse()
         status = int(resp.status)
+        reason = (resp.reason or "").strip()
         new_sid = resp.headers.get("mcp-session-id") or session_id
         ctype = (resp.headers.get("content-type") or "").lower()
         body_text = resp.read().decode("utf-8", errors="replace")
     finally:
         conn.close()
 
+    status_label = f"HTTP {status} {reason}".strip()
     if "text/event-stream" in ctype:
         events: list[dict[str, Any]] = []
         data_lines: list[str] = []
@@ -1451,13 +1459,34 @@ def _mcp_http_rpc(
                 obj = json.loads("\n".join(data_lines))
                 if isinstance(obj, dict):
                     events.append(obj)
-        parsed = events[-1] if events else {}
+        if events:
+            parsed: Any = events[-1]
+        elif body_text.strip():
+            parsed = {
+                "error": f"{status_label}: non-JSON event-stream response",
+                "body_snippet": body_text.strip()[:200],
+            }
+        else:
+            parsed = {}
+    elif body_text.strip():
+        try:
+            parsed = json.loads(body_text)
+        except json.JSONDecodeError:
+            parsed = {
+                "error": f"{status_label}: non-JSON response",
+                "body_snippet": body_text.strip()[:200],
+            }
     else:
-        parsed = json.loads(body_text) if body_text.strip() else {}
-    return status, parsed if isinstance(parsed, dict) else {}, new_sid
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {
+            "error": f"{status_label}: unexpected JSON type {type(parsed).__name__}",
+            "body_snippet": body_text.strip()[:200],
+        }
+    return status, parsed, new_sid
 
 
-def _probe_mcp_task_spec(sock_path: Path) -> dict[str, Any]:
+def _probe_mcp_task_spec(sock_path: Path, *, port: int | None = None) -> dict[str, Any]:
     st_init, res_init, sid = _mcp_http_rpc(
         sock_path,
         {
@@ -1470,11 +1499,26 @@ def _probe_mcp_task_spec(sock_path: Path) -> dict[str, Any]:
                 "clientInfo": {"name": "chtc-ep-smoke", "version": "0.1.0"},
             },
         },
+        port=port,
     )
+    if st_init != 200 or "error" in res_init:
+        err: dict[str, Any] = {
+            "init_status": st_init,
+            "call_status": None,
+            "ok": False,
+            "has_result": False,
+            "init_keys": sorted(res_init.keys()),
+        }
+        if "error" in res_init:
+            err["error"] = res_init["error"]
+        if "body_snippet" in res_init:
+            err["body_snippet"] = res_init["body_snippet"]
+        return err
     with contextlib.suppress(Exception):
         _mcp_http_rpc(
             sock_path,
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            port=port,
             session_id=sid,
         )
     st_call, res_call, _ = _mcp_http_rpc(
@@ -1488,17 +1532,23 @@ def _probe_mcp_task_spec(sock_path: Path) -> dict[str, Any]:
                 "arguments": {"params": {"task": "tclean"}},
             },
         },
+        port=port,
         session_id=sid,
     )
     call_result = res_call.get("result") if isinstance(res_call.get("result"), dict) else {}
     is_error = bool(call_result.get("isError", False)) or ("error" in res_call)
-    return {
+    out: dict[str, Any] = {
         "init_status": st_init,
         "call_status": st_call,
-        "ok": st_init == 200 and st_call == 200 and not is_error,
+        "ok": st_init == 200 and st_call == 200 and not is_error and bool(call_result),
         "has_result": bool(call_result),
         "init_keys": sorted(res_init.keys()),
     }
+    if "error" in res_call:
+        out["error"] = res_call["error"]
+    if "body_snippet" in res_call:
+        out["body_snippet"] = res_call["body_snippet"]
+    return out
 
 
 def _probe_jetstream_tls(base_url: str) -> dict[str, Any]:
@@ -1648,7 +1698,9 @@ def _start_mcp_sidecar(
         start_new_session=True,
     )
     try:
-        _wait_for_sockets(socks, sidecar_proc=proc, timeout_sec=60.0)
+        _wait_for_sockets(
+            list(zip(socks, ports, strict=True)), sidecar_proc=proc, timeout_sec=60.0
+        )
     except BaseException:
         _stop_sidecar(proc, log_fh)
         raise
@@ -1876,7 +1928,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 agent_meta["mcp_ports"] = mcp_ports
                 checks["mcp_ports_ready"] = True
-                checks["mcp_task_spec"] = _probe_mcp_task_spec(sock_dir / "m0")
+                checks["mcp_task_spec"] = _probe_mcp_task_spec(
+                    sock_dir / "m0", port=mcp_ports["ms-inspect"]
+                )
             else:
                 checks["mcp_ports_ready"] = None
 

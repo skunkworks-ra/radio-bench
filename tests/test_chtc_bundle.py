@@ -1257,3 +1257,127 @@ def test_agent_sub_runs_do_not_overwrite_each_other() -> None:
         chtc_bundle.render_agent_sub(container_image="a.sif", handoff_osdf_url="osdf:///x", runs=2)
     with pytest.raises(ValueError, match="at least 1"):
         chtc_bundle.render_agent_sub(container_image="a.sif", handoff_osdf_url=url, runs=0)
+
+
+def test_mcp_unix_probe_sends_host_port_and_handles_non_json(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    import http.server
+
+    expected_port = 18421
+    expected_host = f"127.0.0.1:{expected_port}"
+    seen: list[tuple[str, str, str | None]] = []
+    seen_sessions: list[str | None] = []
+    mode = {"corrupt_200": False}
+
+    class FakeMCP(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def _send(
+            self,
+            status: int,
+            body: bytes,
+            ctype: str = "text/plain; charset=utf-8",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+            self.close_connection = True
+
+        def _check_host(self) -> bool:
+            host = self.headers.get("Host")
+            seen.append((self.command, self.path, host))
+            if host != expected_host:
+                self._send(421, b"Invalid Host header")
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._check_host():
+                return
+            self._send(404, b"Not Found")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b""
+            if not self._check_host():
+                return
+            if mode["corrupt_200"]:
+                self._send(200, b"<html>not json</html>", "text/html")
+                return
+            req = json.loads(raw.decode("utf-8"))
+            method = req.get("method")
+            if method == "initialize":
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {}}}
+                ).encode()
+                self._send(200, body, "application/json", {"Mcp-Session-Id": "sess-1"})
+            elif method == "notifications/initialized":
+                self._send(202, b"")
+            elif method == "tools/call":
+                seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{"type": "text", "text": "ok"}],
+                            "isError": False,
+                        },
+                    }
+                ).encode()
+                self._send(200, body, "application/json")
+            else:
+                self._send(400, b"unknown method")
+
+    sock = tmp_path_factory.mktemp("s") / "m0"
+    server = run_ep_agent._start_unix_server(sock, FakeMCP)
+    fake_proc = mock.Mock()
+    fake_proc.poll.return_value = None
+    try:
+        # Positive path: _wait_for_sockets and _probe_mcp_task_spec send Host: 127.0.0.1:<port>.
+        run_ep_agent._wait_for_sockets(
+            [(sock, expected_port)], sidecar_proc=fake_proc, timeout_sec=5.0
+        )
+        res_ok = run_ep_agent._probe_mcp_task_spec(sock, port=expected_port)
+        assert res_ok["ok"] is True
+        assert res_ok["init_status"] == 200
+        assert res_ok["call_status"] == 200
+        assert res_ok["has_result"] is True
+        assert [h for _, _, h in seen] == [expected_host] * 4
+        assert seen_sessions == ["sess-1"]
+
+        # Negative control 1: omitting port reproduces Host: 127.0.0.1 -> 421 plain-text failure
+        # without raising JSONDecodeError, reporting status + body snippet.
+        seen.clear()
+        res_421 = run_ep_agent._probe_mcp_task_spec(sock)
+        assert res_421["ok"] is False
+        assert res_421["init_status"] == 421
+        assert res_421["call_status"] is None
+        assert "421" in res_421["error"]
+        assert "Invalid Host header" in res_421["body_snippet"]
+        assert seen == [("POST", "/mcp", "127.0.0.1")]
+
+        # Negative control 2: 200 OK with non-JSON body never silently succeeds.
+        mode["corrupt_200"] = True
+        res_bad = run_ep_agent._probe_mcp_task_spec(sock, port=expected_port)
+        assert res_bad["ok"] is False
+        assert res_bad["init_status"] == 200
+        assert "200" in res_bad["error"]
+        assert "not json" in res_bad["body_snippet"]
+    finally:
+        server.shutdown()
+        server.server_close()
