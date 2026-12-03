@@ -20,6 +20,13 @@ From: casa-base.sif
     HOME=/opt/agent-tools OPENCODE_INSTALL_DIR=/opt/agent-tools/.opencode/bin bash /opt/agent-tools/install.sh --version 1.19.5
     rm /opt/agent-tools/install.sh
     ln -sfn /opt/agent-tools/.opencode/bin/opencode /usr/local/bin/opencode
+    # OpenCode needs this for skill, grep and glob; it cannot download it without internet.
+    curl -fsSL https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-unknown-linux-musl.tar.gz -o /opt/agent-tools/rg.tar.gz
+    echo "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599  /opt/agent-tools/rg.tar.gz" | sha256sum -c -
+    tar -xzf /opt/agent-tools/rg.tar.gz -C /usr/local/bin --no-same-owner --strip-components=1 ripgrep-15.1.0-x86_64-unknown-linux-musl/rg
+    rm /opt/agent-tools/rg.tar.gz
+    chmod 0755 /usr/local/bin/rg
+    rg --version | grep -q "^ripgrep 15.1.0"
     chmod -R a+rX /opt/agent-tools /opt/radio-tools
     test "$(/usr/local/bin/opencode --version | tail -1)" = 1.19.5
     /opt/casa-venv/bin/python -c "import importlib.util as u; assert all(u.find_spec(m) is None for m in ('ms_inspect', 'ms_modify', 'ms_create', 'casa_tasks', 'radio_bench'))"
