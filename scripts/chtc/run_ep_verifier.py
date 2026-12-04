@@ -406,7 +406,10 @@ def main(argv: list[str] | None = None) -> int:
                 [
                     py_bin,
                     "-m",
-                    "radio_bench.grading.runner",
+                    # guide-graded tasks ship task.json + reference.json instead of a rubric
+                    "radio_bench.grading.guide.runner"
+                    if (tests_dir / "reference.json").is_file()
+                    else "radio_bench.grading.runner",
                     "--workspace",
                     str(workspace_dir),
                     "--tests-dir",

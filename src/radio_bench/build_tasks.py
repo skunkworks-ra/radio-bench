@@ -161,6 +161,8 @@ class TaskSpec:
     suite_id: str | None = None
     split: str = "dev"
     stages: tuple[str, ...] = ()
+    grader: str = "rubric"
+    reference_dir: Path | None = None
 
     @property
     def effective_verifier_cpus(self) -> int:
@@ -282,26 +284,33 @@ def load_suite_tasks(
                     f"{task_id}: Missing oracle script {tspec.oracle_script} in {suite_dir}"
                 )
 
-            rubric_path = _resolve_suite_asset_path(tspec.rubric, suite_dir, repo_roots)
-            if not rubric_path.is_file():
-                raise FileNotFoundError(f"{task_id}: Missing rubric file {rubric_path}")
-            parsed_rubric = RubricSpec.model_validate(
-                loads_strict_json(rubric_path.read_text(encoding="utf-8"))
-            )
-            if parsed_rubric.task_id != task_id:
-                raise ValueError(
-                    f"{rubric_path}: rubric task_id={parsed_rubric.task_id!r} != {task_id!r}"
+            rubric_path: Path | None = None
+            extract_cfg_json: str | None = None
+            reference_dir: Path | None = None
+            if tspec.grader == "guide":
+                reference_dir = _resolve_spec_data_path(str(tspec.reference_dir), eff_data_root)
+                if not (reference_dir / "reference.json").is_file():
+                    raise FileNotFoundError(f"{task_id}: no reference.json in {reference_dir}")
+            else:
+                rubric_path = _resolve_suite_asset_path(str(tspec.rubric), suite_dir, repo_roots)
+                if not rubric_path.is_file():
+                    raise FileNotFoundError(f"{task_id}: Missing rubric file {rubric_path}")
+                parsed_rubric = RubricSpec.model_validate(
+                    loads_strict_json(rubric_path.read_text(encoding="utf-8"))
                 )
-
-            extract_cfg = manifest.to_extract_config(task_id)
-            extract_cfg_json = (
-                json.dumps(
-                    extract_cfg.model_dump(mode="json"),
-                    indent=2,
-                    allow_nan=False,
+                if parsed_rubric.task_id != task_id:
+                    raise ValueError(
+                        f"{rubric_path}: rubric task_id={parsed_rubric.task_id!r} != {task_id!r}"
+                    )
+                extract_cfg = manifest.to_extract_config(task_id)
+                extract_cfg_json = (
+                    json.dumps(
+                        extract_cfg.model_dump(mode="json"),
+                        indent=2,
+                        allow_nan=False,
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
 
             # Resolve checkpoint / MS / ground_truth paths
             ckpt_entry = manifest.checkpoints.entries.get(tspec.checkpoint_in)
@@ -373,6 +382,8 @@ def load_suite_tasks(
                     suite_id=suite_id,
                     split=manifest.suite.split,
                     stages=tuple(tspec.stages),
+                    grader=tspec.grader,
+                    reference_dir=reference_dir,
                 )
             )
 
@@ -1165,6 +1176,11 @@ def compile_variant(
     tests_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(tests_dir, 0o755)
 
+    if spec.grader == "guide":
+        return _write_guide_tests(
+            spec, tests_dir, engine=engine, platform=platform, variant_dir=variant_dir
+        )
+
     if spec.extract_config_json is not None and spec.rubric_path is not None:
         _write_text_file(tests_dir / "extract_config.json", spec.extract_config_json)
         _copy_regular_file(spec.rubric_path, tests_dir / "rubric.json")
@@ -1222,6 +1238,32 @@ def compile_variant(
         yaml.safe_dump(verifier_compose, sort_keys=False),
     )
 
+    return variant_dir
+
+
+def _write_guide_tests(
+    spec: TaskSpec, tests_dir: Path, *, engine: str, platform: str | None, variant_dir: Path
+) -> Path:
+    """tests/ for a guide-graded task: the reference bundle, task.json and a test.sh calling grading.guide.runner."""
+    assert spec.reference_dir is not None
+    _hardlink_tree(spec.reference_dir, tests_dir)
+    _write_text_file(
+        tests_dir / "task.json", json.dumps({"task_id": spec.task_id, "stage": spec.stage}) + "\n"
+    )
+    test_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'export OMP_NUM_THREADS="${{OMP_NUM_THREADS:-{spec.effective_verifier_cpus}}}"\n'
+        "/opt/casa-venv/bin/python -m radio_bench.grading.guide.runner "
+        "--workspace /workspace --tests-dir /tests --log-dir /logs/verifier\n"
+    )
+    _write_text_file(tests_dir / "test.sh", test_sh, mode=0o755)
+    verifier_compose = _build_verifier_compose(
+        verifier_cpus=spec.effective_verifier_cpus, engine=engine, platform=platform
+    )
+    _write_text_file(
+        tests_dir / "docker-compose.yaml", yaml.safe_dump(verifier_compose, sort_keys=False)
+    )
     return variant_dir
 
 

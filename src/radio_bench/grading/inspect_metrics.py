@@ -41,6 +41,8 @@ def load_suite_task_registry(
             sdir = toml_path.parent
             sm = SuiteManifest.model_validate(tomllib.loads(toml_path.read_text(encoding="utf-8")))
             for tid, tspec in sm.tasks.items():
+                if tspec.grader != "rubric":  # graded by grading.guide, no rubric
+                    continue
                 ec = sm.to_extract_config(tid)
                 rb_path = sdir / tspec.rubric
                 if not rb_path.is_file():

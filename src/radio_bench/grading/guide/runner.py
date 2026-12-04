@@ -21,12 +21,6 @@ from radio_bench.grading.guide import cal, img, meta, vis
 PASS_MIN = 0.85
 MS = "input.ms"
 IMAGE = "mosaic_target"
-INTENT_NEED = {  # field name -> words its scan intents must contain, if the agent set intents
-    "J1331+3030": ("CALIBRATE_FLUX", "CALIBRATE_BANDPASS"),
-    "J1822-0938": ("CALIBRATE_PHASE",),
-    "J0319+4130": ("CALIBRATE_POL_LEAKAGE",),
-}
-TARGET_INTENT = ("OBSERVE_TARGET",)
 
 
 def _finite(x):
@@ -99,8 +93,8 @@ def grade_intents(ws: Path, ref: dict) -> dict:
         return {"score": 1.0, "set": False}
     wrong = []
     for name, words in got.items():
-        need = INTENT_NEED.get(
-            name, TARGET_INTENT if name in ref["metadata"]["target_fields"] else ()
+        need = ref["intents"].get(
+            name, ref["intents"]["_targets"] if name in ref["metadata"]["target_fields"] else []
         )
         if not all(any(w in x for x in words) for w in need):
             wrong.append(name)

@@ -519,12 +519,22 @@ class SuiteTaskSpec(BaseModel):
     memory_mb: int | None = None
     instruction: str
     oracle_script: str
-    rubric: str
+    rubric: str | None = None
+    grader: str = "rubric"  # "rubric" (declarative rubric.json) or "guide" (grading.guide, against a human reduction)
+    reference_dir: str | None = (
+        None  # grader="guide": files shipped to /tests (reference.json and friends)
+    )
 
     @model_validator(mode="after")
     def _validate_stages(self) -> SuiteTaskSpec:
         if not self.stages:
             raise ValueError("SuiteTaskSpec.stages must be non-empty")
+        if self.grader not in ("rubric", "guide"):
+            raise ValueError(f"unknown grader {self.grader!r}")
+        if self.grader == "rubric" and not self.rubric:
+            raise ValueError("grader='rubric' needs rubric")
+        if self.grader == "guide" and not self.reference_dir:
+            raise ValueError("grader='guide' needs reference_dir")
         return self
 
     @property

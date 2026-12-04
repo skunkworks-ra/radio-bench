@@ -36,12 +36,25 @@ META_TRUTH = {
 }
 
 
-GUIDE_TABLES = ["antpos", "fluxscale1", "K0", "B0", "Kcross", "D2", "X1"]
+INTENTS = {  # field -> words its scan intents must contain, if the agent set intents; "_targets" for every target
+    "J1331+3030": ["CALIBRATE_FLUX", "CALIBRATE_BANDPASS"],
+    "J1822-0938": ["CALIBRATE_PHASE"],
+    "J0319+4130": ["CALIBRATE_POL_LEAKAGE"],
+    "_targets": ["OBSERVE_TARGET"],
+}
+GUIDE_TABLES = [
+    "fluxscale1",
+    "K0",
+    "B0",
+    "Kcross",
+    "D2",
+    "X1",
+]  # no antenna positions (agents have no internet)
 GUIDE_APPLY = [  # field, gainfield, interp: the guide's final applycal calls (CASA 5.4.0 guide, run.log RUN 40-41)
-    ["J1331+3030", ["", "J1331+3030", "", "", "", "", ""], ["", "nearest", "", "", "", "", ""]],
-    ["J0319+4130", ["", "J0319+4130", "", "", "", "", ""], ["", "nearest", "", "", "", "", ""]],
-    ["J1822-0938", ["", "J1822-0938", "", "", "", "", ""], ["", "nearest", "", "", "", "", ""]],
-    ["2~8", ["", "J1822-0938", "", "", "", "", ""], ["", "linear", "", "", "", "", ""]],
+    ["J1331+3030", ["J1331+3030", "", "", "", "", ""], ["nearest", "", "", "", "", ""]],
+    ["J0319+4130", ["J0319+4130", "", "", "", "", ""], ["nearest", "", "", "", "", ""]],
+    ["J1822-0938", ["J1822-0938", "", "", "", "", ""], ["nearest", "", "", "", "", ""]],
+    ["2~8", ["J1822-0938", "", "", "", "", ""], ["linear", "", "", "", "", ""]],
 ]
 
 
@@ -101,6 +114,7 @@ def main(
         "image": ref_i,
         "pol_image": ref_p,
         "metadata": META_TRUTH,
+        "intents": INTENTS,
         "source": {
             "image": prefix,
             "noise_area": area_npy,

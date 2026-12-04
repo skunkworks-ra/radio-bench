@@ -3,11 +3,11 @@
   raw/            the untouched archive MS (inspect, precal, e2e start here)
   post_precal/    the guide's MS after its pre-calibration steps: scan 1, ea13+ea15 flagged, quack 10 s,
                   flux model set on J1331+3030 (written into MODEL_DATA, not
-                  the guide's virtual model, which points at an absolute path) (calibrate starts here); antenna-position table alongside
+                  the guide's virtual model, which points at an absolute path) (calibrate starts here); no antenna positions
   post_calibrate/ the guide's calibrated, split target MS (image starts here)
 
 Run inside the CASA container: python build_3c391_guide_checkpoints.py OUT_DIR GUIDE_DIR TGZ GUIDE_TEXT
-GUIDE_DIR holds the finished guide reduction (antpos table, 3c391_ctm_mosaic_spw0.ms)."""
+GUIDE_DIR holds the finished guide reduction made without antenna positions (3c391_ctm_mosaic_spw0.ms)."""
 
 from __future__ import annotations
 
@@ -48,15 +48,12 @@ def main(out: str, guide_dir: str, tgz: str, guide_text: str) -> None:
     out_p, g = Path(out), Path(guide_dir)
     raw = out_p / "raw"
     raw.mkdir(parents=True)
-    subprocess.run(["tar", "xzf", tgz, "-C", str(raw)], check=True)
+    subprocess.run(["tar", "xzf", tgz, "--no-same-owner", "-C", str(raw)], check=True)
     (raw / MS).rename(raw / "input.ms")
 
     pre = out_p / "post_precal"
     pre.mkdir()
     shutil.copytree(raw / "input.ms", pre / MS)
-    shutil.copytree(
-        g / "3c391_ctm_mosaic_10s_spw0.antpos", pre / "3c391_ctm_mosaic_10s_spw0.antpos"
-    )
     import os
 
     from casatasks import flagdata, setjy
@@ -68,7 +65,7 @@ def main(out: str, guide_dir: str, tgz: str, guide_text: str) -> None:
         for name, code in guide_steps(Path(guide_text).read_text()):
             if (
                 name == "gencal"
-            ):  # antenna positions need the internet: the guide's own table is copied in
+            ):  # no antenna positions: agents have no internet (Preshanth 2026-12-03)
                 ran.append("SKIP " + code)
                 continue
             if "listmodels" in code:
