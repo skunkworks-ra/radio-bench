@@ -123,6 +123,20 @@ For `s1_inspect__11_full`. Request limits are per person, from the NRP fair use 
 
 NRP also allows at most 48,000 output tokens per minute per key and model. Bigger tasks send more text, so work the numbers out again. Models with no `pricing` in `configs/models.toml` show a cost of 0, which means not priced, not free. Do not go over NRP's limits: other people share those servers.
 
+### 5. 3C391 starting data
+
+The 3C391 tasks start from three Measurement Sets. raw is the NRAO tutorial download as is. The other two are built on the cluster by one job: `scripts/chtc/g3c391_checkpoints/make_ckpt.sub` (rebuilt from the ad of job `1393206`, 2026-12-04) runs `make_ckpt.sh`, which fetches the raw MS from NRAO, runs the CASA 5.4.0 guide calibration as written (`variant.py same`, no antenna positions), and builds post_precal and post_calibrate with `data_builders/build_3c391_guide_checkpoints.py`.
+
+To run it: copy `make_ckpt.sub`, `make_ckpt.sh`, `variant.py`, the builder and the guide text to one folder on `ap1`, then `condor_submit make_ckpt.sub`. The guide text is the page source of the casaguides.nrao.edu page "VLA Continuum Tutorial 3C391-CASA5.4.0", saved as `VLA_Continuum_Tutorial_3C391-CASA5.4.0.txt` (sha256 `e95d5581e64360239b98e434e232e3d9649630d49eed96884a148091253febde`); it is not in this repo. The container and output paths in `make_ckpt.sub` are in Preshanth's OSDF space: change them to your own `osdf_root` (`bench.toml`), and build the verifier container yourself (`render-build-sub`, section 3) if you cannot read his. The submit file has no `log` line, as the original job had none; add one if you want it (it must be in your home on `ap1`).
+
+| Starting point | Used by | File the runs use | sha256 |
+|---|---|---|---|
+| raw | inspect, precal, e2e | `3c391_ctm_mosaic_10s_spw0.ms.tgz` (NRAO) | `9152b1ce8603a3b0ffd50ce3d3c57f53a82e6fde89fd6a4b5fa4f8c7d8481910` |
+| post_precal | calibrate | `g3c391_post_precal_v2.tar.zst` | `ffd6dcec9aa50b46fc777c41ead8b1d5c9e049330af31487b87da2908c0728f2` |
+| post_calibrate | image | `g3c391_post_calibrate_v3.tar.zst` | `2451b9d367603a971c95cc2899f81ef4cba4e226cf0f6225ff873303975d5fc8` |
+
+Known bug, not yet fixed: the job's `post_calibrate` (written as `_v2`) is broken (SPECTRAL_WINDOW, DATA_DESCRIPTION and POLARIZATION have 0 rows), because the row counts were still in `table.lock` files when `make_ckpt.sh` deleted them; the builder's `shutil.copytree` has the same problem. Rerunning the job therefore does not reproduce v3. v3 was made by hand, and that step is not scripted: copy the split MS with its locks, open each subtable read-write, add and remove one row so CASA rewrites `table.dat`. Use the v3 file on OSDF. The same notes and scripts are in the private Hugging Face dataset `skunkworks-ra/radio-bench`.
+
 ## Repository Layout
 
 - `images/`: Containerfiles (`agent-base`, `mcp-sidecar`, `verifier`), `serve_mcp_sidecar.py`, and `build_images.sh`.

@@ -1,0 +1,13 @@
+# Rebuilt from the recorded job ad of cluster job 1393206 (ap1.facility.path-cc.io, 2026-12-04); the job was not submitted from this file.
+universe = vanilla
+container_image = osdf:///path-facility/data/preshanth.jagannathan/containers/radio-bench/rb-verifier-13a91c3.sif
+executable = make_ckpt.sh
+transfer_input_files = variant.py, build_3c391_guide_checkpoints.py, VLA_Continuum_Tutorial_3C391-CASA5.4.0.txt, https://casa.nrao.edu/Data/EVLA/3C391/3c391_ctm_mosaic_10s_spw0.ms.tgz
+transfer_output_files = out/ckpt_small.tar, out/g3c391_post_precal.tar.zst, out/g3c391_post_calibrate.tar.zst
+transfer_output_remaps = "g3c391_post_precal.tar.zst=osdf:///path-facility/data/preshanth.jagannathan/data/outputs/radio-bench/g3c391/g3c391_post_precal_v2.tar.zst;g3c391_post_calibrate.tar.zst=osdf:///path-facility/data/preshanth.jagannathan/data/outputs/radio-bench/g3c391/g3c391_post_calibrate_v2.tar.zst"
+output = ckpt.out
+error = ckpt.err
+request_cpus = 8
+request_memory = 16384
+request_disk = 52428800
+queue
