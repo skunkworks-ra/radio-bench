@@ -1,4 +1,4 @@
-"""Standalone CASA 6.7.6.14 oracle solver for r1_3c391_inspect (inspect)."""
+"""Standalone CASA 6.7.6.14 oracle solver for g_3c391_inspect (inspect)."""
 
 from __future__ import annotations
 
@@ -333,6 +333,7 @@ def run_solver(workspace: Path) -> None:
         "flux_calibrator": info["flux_calibrator"],
         "bandpass_calibrator": info["bandpass_calibrator"],
         "phase_calibrator": info["phase_calibrator"],
+        "pol_leakage_calibrator": info["aux_calibrators"][0] if info["aux_calibrators"] else "",
         "target_fields": info["target_fields"],
         "dead_antennas": info["dead_antennas"],
         "bandpass_min_elevation_deg": info["bandpass_min_elevation_deg"],
@@ -344,7 +345,7 @@ def run_solver(workspace: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Standalone CASA oracle solver for r1_3c391_inspect."
+        description="Standalone CASA oracle solver for g_3c391_inspect."
     )
     parser.add_argument("--workspace", type=Path, default=Path("/workspace"))
     args = parser.parse_args()
