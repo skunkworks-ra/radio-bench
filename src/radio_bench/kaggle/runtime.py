@@ -189,9 +189,13 @@ def _locate_extracted_ms(root: Path) -> Path:
 
 
 def _stage_ms(seed_path: Path, target_ms: Path, extract_tmp: Path) -> None:
-    """Copy a seed MS directory or extract a compressed MS archive to ``target_ms``."""
+    """Copy a seed MS directory or extract a compressed MS archive to ``target_ms``.
+
+    Preserves ``table.lock`` files because casacore stores table sync/row-count metadata
+    inside them; deleting ``table.lock`` can silently zero subtable row counts.
+    """
     if seed_path.is_dir():
-        shutil.copytree(seed_path, target_ms, ignore=shutil.ignore_patterns("table.lock"))
+        shutil.copytree(seed_path, target_ms)
         return
     if not seed_path.is_file():
         raise FileNotFoundError(f"Seed MS path does not exist: {seed_path}")
@@ -199,9 +203,6 @@ def _stage_ms(seed_path: Path, target_ms: Path, extract_tmp: Path) -> None:
     _safe_extract_tar(seed_path, extract_tmp)
     extracted = _locate_extracted_ms(extract_tmp)
     shutil.move(str(extracted), str(target_ms))
-    for lock in target_ms.rglob("table.lock"):
-        with contextlib.suppress(OSError):
-            lock.unlink()
 
 
 class WorkspaceSession:

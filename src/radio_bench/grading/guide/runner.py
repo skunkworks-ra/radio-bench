@@ -64,21 +64,24 @@ def _intents(ms: str) -> dict[str, set[str]]:
     from casatools import table
 
     tb = table()
-    tb.open(ms + "/STATE")
+    tb.open(ms + "/STATE", nomodify=True)
     try:
         modes = list(tb.getcol("OBS_MODE")) if tb.nrows() else []
     finally:
         tb.close()
-    tb.open(ms + "/FIELD")
+        tb.done()
+    tb.open(ms + "/FIELD", nomodify=True)
     try:
         names = list(tb.getcol("NAME"))
     finally:
         tb.close()
-    tb.open(ms)
+        tb.done()
+    tb.open(ms, nomodify=True)
     try:
         fid, sid = tb.getcol("FIELD_ID"), tb.getcol("STATE_ID")
     finally:
         tb.close()
+        tb.done()
     out: dict[str, set[str]] = {n: set() for n in names}
     for fi, si in set(zip(fid.tolist(), sid.tolist(), strict=True)):
         if 0 <= si < len(modes):
@@ -114,11 +117,12 @@ def _model_amp(ms: str, field: int) -> float:
         except Exception:  # no model at all, or a broken virtual model
             return float("nan")
         tb = table()
-        tb.open(out)
+        tb.open(out, nomodify=True)
         try:
             d, f = tb.getcol("DATA"), tb.getcol("FLAG")
         finally:
             tb.close()
+            tb.done()
     a = np.abs(d[[0, -1]])
     good = ~f[[0, -1]]
     return float(np.median(a[good])) if good.any() else float("nan")

@@ -56,7 +56,31 @@ def main(out: str, guide_dir: str, tgz: str, guide_text: str) -> None:
     shutil.copytree(raw / "input.ms", pre / MS)
     import os
 
-    from casatasks import flagdata, setjy
+    from casatasks import clearstat, flagdata, setjy
+    from casatools import table
+
+    def _flush_ms(ms_dir: Path) -> None:
+        clearstat()
+        tb = table()
+        for sub in (
+            "",
+            "SPECTRAL_WINDOW",
+            "DATA_DESCRIPTION",
+            "POLARIZATION",
+            "FIELD",
+            "ANTENNA",
+            "STATE",
+        ):
+            target = ms_dir / sub if sub else ms_dir
+            if not (target / "table.dat").is_file():
+                continue
+            tb.open(str(target), nomodify=False)
+            try:
+                tb.flush()
+            finally:
+                tb.close()
+                tb.done()
+        clearstat()
 
     cwd = os.getcwd()
     os.chdir(pre)
@@ -78,6 +102,7 @@ def main(out: str, guide_dir: str, tgz: str, guide_text: str) -> None:
             ran.append(code)
     finally:
         os.chdir(cwd)
+    _flush_ms(pre / MS)
     (pre / MS).rename(pre / "input.ms")
     if (pre / (MS + ".flagversions")).is_dir():
         (pre / (MS + ".flagversions")).rename(pre / "input.ms.flagversions")
@@ -85,7 +110,9 @@ def main(out: str, guide_dir: str, tgz: str, guide_text: str) -> None:
 
     post = out_p / "post_calibrate"
     post.mkdir()
-    shutil.copytree(g / "3c391_ctm_mosaic_spw0.ms", post / "input.ms")
+    src_split = g / "3c391_ctm_mosaic_spw0.ms"
+    _flush_ms(src_split)
+    shutil.copytree(src_split, post / "input.ms")
     print("CHECKPOINTS_OK")
 
 

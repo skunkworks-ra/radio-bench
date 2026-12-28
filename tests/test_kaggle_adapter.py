@@ -275,7 +275,7 @@ def test_track_b_harbor_export_isolation_and_schema() -> None:
         assert (out_dir / "tests" / "test.sh").is_file()
         assert (out_dir / "tests" / "_grader" / "radio_bench" / "grading" / "runner.py").is_file()
 
-        # Hard isolation: zero grading/truth files or table.lock inside environment/
+        # Hard isolation: zero grading/truth files inside environment/
         env_files = [
             str(p.relative_to(out_dir / "environment"))
             for p in (out_dir / "environment").rglob("*")
@@ -283,7 +283,6 @@ def test_track_b_harbor_export_isolation_and_schema() -> None:
         assert not any(
             "ground_truth" in f or "rubric" in f or "reference.json" in f for f in env_files
         )
-        assert not any(f.endswith("table.lock") for f in env_files)
         assert not any("radio_bench" in f for f in env_files)
 
         # Public base Dockerfile must not install claude or opencode
@@ -488,7 +487,15 @@ def test_kbench_canary_scripts_import_and_infer_float_result_type(
     try:
         for rel, attr in (
             ("kaggle_tasks/s1_inspect_kbench.py", "s1_inspect"),
+            ("kaggle_tasks/s1_precal_kbench.py", "s1_precal"),
+            ("kaggle_tasks/s1_calibrate_kbench.py", "s1_calibrate"),
+            ("kaggle_tasks/s1_image_kbench.py", "s1_image"),
+            ("kaggle_tasks/s2_e2e_synth_kbench.py", "s2_e2e_synth"),
             ("kaggle_tasks/g_3c391_inspect_kbench.py", "g_3c391_inspect"),
+            ("kaggle_tasks/g_3c391_precal_kbench.py", "g_3c391_precal"),
+            ("kaggle_tasks/g_3c391_calibrate_kbench.py", "g_3c391_calibrate"),
+            ("kaggle_tasks/g_3c391_image_kbench.py", "g_3c391_image"),
+            ("kaggle_tasks/g_3c391_e2e_kbench.py", "g_3c391_e2e"),
         ):
             script_path = repo / rel
             spec = importlib.util.spec_from_file_location(f"canary_{attr}", script_path)

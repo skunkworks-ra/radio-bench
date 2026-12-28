@@ -60,11 +60,9 @@ def _vendor_grader_package(tests_dir: Path, repo_root: Path) -> None:
     )
 
 
-def _stage_ms_without_locks(src_ms: Path, dst_ms: Path) -> None:
-    """Stage an MS directory cleanly via hardlinks where possible, excluding ``table.lock``."""
+def _stage_ms_tree(src_ms: Path, dst_ms: Path) -> None:
+    """Stage an MS directory cleanly via hardlinks where possible, preserving casacore table.lock."""
     _hardlink_tree(src_ms, dst_ms)
-    for lock in dst_ms.rglob("table.lock"):
-        lock.unlink(missing_ok=True)
 
 
 def _render_single_container_dockerfile(
@@ -83,8 +81,7 @@ def _render_single_container_dockerfile(
         lines.append("COPY data/calibrators.ms /workspace/calibrators.ms")
     lines.extend(
         [
-            "RUN find /workspace -name 'table.lock' -delete \\",
-            "    && chown -R 1000:1000 /workspace \\",
+            "RUN chown -R 1000:1000 /workspace \\",
             "    && chmod -R u+rwX,go+rX /workspace",
             "",
             "WORKDIR /workspace",
@@ -197,10 +194,10 @@ def export_harbor_task(
 
     # 2. environment/Dockerfile + staged MS data (zero grading/truth files)
     input_ms = override_input_ms.resolve() if override_input_ms else spec.input_ms
-    _stage_ms_without_locks(input_ms, data_dir / "input.ms")
+    _stage_ms_tree(input_ms, data_dir / "input.ms")
     has_cal = spec.input_calibrators_ms is not None and spec.input_calibrators_ms.is_dir()
     if has_cal and spec.input_calibrators_ms is not None:
-        _stage_ms_without_locks(spec.input_calibrators_ms, data_dir / "calibrators.ms")
+        _stage_ms_tree(spec.input_calibrators_ms, data_dir / "calibrators.ms")
     _write_text_file(
         env_dir / "Dockerfile",
         _render_single_container_dockerfile(base_image, has_calibrators_ms=has_cal),

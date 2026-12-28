@@ -74,7 +74,7 @@ input_ms = "guide_3c391_checkpoints/raw/input.ms"
 input_ms = "guide_3c391_checkpoints/post_precal/input.ms"
 
 [checkpoints.entries.post_calibrate]
-input_ms = "guide_3c391_checkpoints/post_calibrate/input.ms"
+input_ms = "guide_3c391_post_calibrate_v3/input.ms"
 
 [tasks.g_3c391_inspect]
 stages = ["inspect"]
