@@ -238,15 +238,7 @@ image_exists() {
 }
 
 build_casa_base() {
-    if [ ! -d "$HOST_CASA_DATA" ]; then
-        echo "HOST_CASA_DATA directory not found: ${HOST_CASA_DATA}" >&2
-        exit 1
-    fi
-    echo "[build_ep_sifs] Staging CASA measures data from ${HOST_CASA_DATA}..."
     mkdir -p "$STAGE_ROOT/casa_ctx"
-    cp -RL "$HOST_CASA_DATA" "$STAGE_ROOT/casa_ctx/casa-data"
-    chmod -R a+rX "$STAGE_ROOT/casa_ctx/casa-data"
-
     echo "[build_ep_sifs] Building ${CASA_BASE_IMG} (${EP_PLATFORM})..."
     "$CONTAINER_CLI" build \
         "${BUILD_FLAGS[@]}" \

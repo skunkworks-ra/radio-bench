@@ -461,6 +461,6 @@ def test_build_ep_sifs_script_syntax_and_flags() -> None:
     assert '"rb-agent-mcp" "$ANALYST_TAG"' in text
     assert '"rb-verifier" "$BENCH_SHA"' in text
     assert "Uncommitted changes" in text
-    assert "HOST_CASA_DATA" in text
+    assert "HOST_CASA_DATA" not in text  # CASA data comes from PyPI, not this machine
     assert "RADIO_ANALYST_REPO" in text
     assert "\u2013" not in text and "\u2014" not in text

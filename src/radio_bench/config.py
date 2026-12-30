@@ -1519,7 +1519,6 @@ def main(argv: list[str] | None = None) -> int:
             "WORK_DIR": str(cfg.work_dir),
             "DATA_DIR": str(cfg.data_dir),
             "RUNS_DIR": str(cfg.runs_dir),
-            "HOST_CASA_DATA": str(cfg.casa_data_dir),
             "TMPDIR": env["TMPDIR"],
             "CONTAINER_TMPDIR": env["CONTAINER_TMPDIR"],
             "MPLCONFIGDIR": env["MPLCONFIGDIR"],
