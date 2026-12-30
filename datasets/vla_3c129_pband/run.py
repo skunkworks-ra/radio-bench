@@ -420,7 +420,19 @@ def cmd_oracle(args: argparse.Namespace, paths: SimpleNamespace) -> int:
         scope="all",
         thinking_levels=None,
     )
-    return _run([sys.executable, "-m", "radio_bench.cli", "run-job", str(job)], dry=args.dry_run)
+    if not args.dry_run:
+        from radio_bench.render_jobs import move_aside_job_dir
+
+        move_aside_job_dir(job)
+    rc = _run([sys.executable, "-m", "radio_bench.cli", "run-job", str(job)], dry=args.dry_run)
+    if rc != 0:
+        return rc
+    if not args.dry_run:
+        from radio_bench.render_jobs import oracle_gate
+
+        if oracle_gate(job) != 0:
+            raise SystemExit("oracle gate failed: not every trial passed")
+    return 0
 
 
 def cmd_eval(args: argparse.Namespace, paths: SimpleNamespace) -> int:

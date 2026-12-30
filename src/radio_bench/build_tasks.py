@@ -161,6 +161,8 @@ class TaskSpec:
     suite_id: str | None = None
     split: str = "dev"
     stages: tuple[str, ...] = ()
+    grader: str = "rubric"
+    reference_dir: Path | None = None
 
     @property
     def effective_verifier_cpus(self) -> int:
@@ -282,26 +284,33 @@ def load_suite_tasks(
                     f"{task_id}: Missing oracle script {tspec.oracle_script} in {suite_dir}"
                 )
 
-            rubric_path = _resolve_suite_asset_path(tspec.rubric, suite_dir, repo_roots)
-            if not rubric_path.is_file():
-                raise FileNotFoundError(f"{task_id}: Missing rubric file {rubric_path}")
-            parsed_rubric = RubricSpec.model_validate(
-                loads_strict_json(rubric_path.read_text(encoding="utf-8"))
-            )
-            if parsed_rubric.task_id != task_id:
-                raise ValueError(
-                    f"{rubric_path}: rubric task_id={parsed_rubric.task_id!r} != {task_id!r}"
+            rubric_path: Path | None = None
+            extract_cfg_json: str | None = None
+            reference_dir: Path | None = None
+            if tspec.grader == "guide":
+                reference_dir = _resolve_spec_data_path(str(tspec.reference_dir), eff_data_root)
+                if not (reference_dir / "reference.json").is_file():
+                    raise FileNotFoundError(f"{task_id}: no reference.json in {reference_dir}")
+            else:
+                rubric_path = _resolve_suite_asset_path(str(tspec.rubric), suite_dir, repo_roots)
+                if not rubric_path.is_file():
+                    raise FileNotFoundError(f"{task_id}: Missing rubric file {rubric_path}")
+                parsed_rubric = RubricSpec.model_validate(
+                    loads_strict_json(rubric_path.read_text(encoding="utf-8"))
                 )
-
-            extract_cfg = manifest.to_extract_config(task_id)
-            extract_cfg_json = (
-                json.dumps(
-                    extract_cfg.model_dump(mode="json"),
-                    indent=2,
-                    allow_nan=False,
+                if parsed_rubric.task_id != task_id:
+                    raise ValueError(
+                        f"{rubric_path}: rubric task_id={parsed_rubric.task_id!r} != {task_id!r}"
+                    )
+                extract_cfg = manifest.to_extract_config(task_id)
+                extract_cfg_json = (
+                    json.dumps(
+                        extract_cfg.model_dump(mode="json"),
+                        indent=2,
+                        allow_nan=False,
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
 
             # Resolve checkpoint / MS / ground_truth paths
             ckpt_entry = manifest.checkpoints.entries.get(tspec.checkpoint_in)
@@ -373,6 +382,8 @@ def load_suite_tasks(
                     suite_id=suite_id,
                     split=manifest.suite.split,
                     stages=tuple(tspec.stages),
+                    grader=tspec.grader,
+                    reference_dir=reference_dir,
                 )
             )
 
@@ -723,26 +734,39 @@ def _build_environment_compose(
     has_calibrators_ms: bool,
     sidecar_image: str,
     mcp_ports: dict[str, int],
+    engine: str = "podman",
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Build environment/docker-compose.yaml for ``arm`` and ``pack``."""
     has_skills = arm in SKILL_ARMS
     has_tools = arm in TOOL_ARMS
+    is_docker = engine == "docker"
+    ro_suffix = ":ro" if is_docker else ":ro,z"
+    eff_platform = platform.strip() if isinstance(platform, str) and platform.strip() else None
     runtime_env = _build_runtime_env(str(cpus))
 
-    main_volumes = ["./data:/seed_data:ro,z"]
+    main_volumes = [f"./data:/seed_data{ro_suffix}"]
     if has_skills:
-        main_volumes.append("./skills:/skills:ro,z")
+        main_volumes.append(f"./skills:/skills{ro_suffix}")
     if has_seed_workspace:
-        main_volumes.append("./seed_workspace:/seed_workspace:ro,z")
+        main_volumes.append(f"./seed_workspace:/seed_workspace{ro_suffix}")
     main_volumes.extend(["workspace_vol:/workspace", "agent_tmp:/var/tmp"])
 
     startup_lines = [
         "set -euo pipefail",
         "mkdir -p /var/tmp/mplconfig",
         "chmod 1777 /var/tmp /var/tmp/mplconfig",
-        "rm -rf /workspace/input.ms /workspace/calibrators.ms /workspace/.ready /workspace/.ws_owned",
-        "cp -a --no-preserve=ownership /seed_data/input.ms /workspace/input.ms",
     ]
+    if is_docker:
+        startup_lines.append(
+            "mkdir -p /logs/agent /logs/verifier && chmod 1777 /logs/agent /logs/verifier 2>/dev/null || true"
+        )
+    startup_lines.extend(
+        [
+            "rm -rf /workspace/input.ms /workspace/calibrators.ms /workspace/.ready /workspace/.ws_owned",
+            "cp -a --no-preserve=ownership /seed_data/input.ms /workspace/input.ms",
+        ]
+    )
     if has_calibrators_ms:
         startup_lines.append(
             "cp -a --no-preserve=ownership /seed_data/calibrators.ms /workspace/calibrators.ms"
@@ -766,7 +790,7 @@ def _build_environment_compose(
         ]
     )
     if has_tools:
-        oc_mcp_doc = {
+        oc_mcp_doc: dict[str, Any] = {
             "mcp": {
                 srv["name"]: {
                     "type": "remote",
@@ -777,6 +801,8 @@ def _build_environment_compose(
                 for srv in _mcp_servers_for_ports(mcp_ports)
             }
         }
+        if arm == ARM_ORCHESTRATED:
+            oc_mcp_doc["default_agent"] = "orchestrate"
         escaped_oc_jsonc = shlex.quote(json.dumps(oc_mcp_doc, indent=2))
         ports_tuple = tuple(int(p) for p in mcp_ports.values())
         tcp_probe = (
@@ -815,11 +841,18 @@ def _build_environment_compose(
 
     main_service: dict[str, Any] = {
         "image": AGENT_IMAGE,
-        "network_mode": AGENT_NETWORK_MODE,
-        "environment": dict(runtime_env),
-        "command": ["bash", "-lc", "\n".join(startup_lines)],
-        "volumes": main_volumes,
     }
+    if eff_platform:
+        main_service["platform"] = eff_platform
+    if not is_docker:
+        main_service["network_mode"] = AGENT_NETWORK_MODE
+    main_service.update(
+        {
+            "environment": dict(runtime_env),
+            "command": ["bash", "-lc", "\n".join(startup_lines)],
+            "volumes": main_volumes,
+        }
+    )
     if has_tools:
         main_service["extra_hosts"] = ["mcp-servers:127.0.0.1"]
 
@@ -849,13 +882,20 @@ def _build_environment_compose(
             if sidecar_image.startswith("${")
             else f"${{RADIO_BENCH_SIDECAR_IMAGE:-{sidecar_image}}}"
         )
-        services["mcp-servers"] = {
+        sidecar_service: dict[str, Any] = {
             "image": sidecar_image_ref,
-            "network_mode": "service:main",
-            "environment": sidecar_env,
-            "command": ["bash", "-lc", sidecar_cmd],
-            "volumes": ["workspace_vol:/workspace", "agent_tmp:/var/tmp"],
         }
+        if eff_platform:
+            sidecar_service["platform"] = eff_platform
+        sidecar_service.update(
+            {
+                "network_mode": "service:main",
+                "environment": sidecar_env,
+                "command": ["bash", "-lc", sidecar_cmd],
+                "volumes": ["workspace_vol:/workspace", "agent_tmp:/var/tmp"],
+            }
+        )
+        services["mcp-servers"] = sidecar_service
 
     return {
         "services": services,
@@ -866,26 +906,41 @@ def _build_environment_compose(
     }
 
 
-def _build_verifier_compose(*, verifier_cpus: int) -> dict[str, Any]:
+def _build_verifier_compose(
+    *,
+    verifier_cpus: int,
+    engine: str = "podman",
+    platform: str | None = None,
+) -> dict[str, Any]:
     """Build isolated tests/docker-compose.yaml."""
+    is_docker = engine == "docker"
+    ro_suffix = ":ro" if is_docker else ":ro,z"
+    eff_platform = platform.strip() if isinstance(platform, str) and platform.strip() else None
     ver_env = _build_runtime_env(str(verifier_cpus))
+    main_service: dict[str, Any] = {
+        "image": VERIFIER_IMAGE,
+    }
+    if eff_platform:
+        main_service["platform"] = eff_platform
+    main_service.update(
+        {
+            "network_mode": VERIFIER_NETWORK_MODE,
+            "environment": dict(ver_env),
+            "command": [
+                "bash",
+                "-lc",
+                "mkdir -p /var/tmp/mplconfig && chmod 1777 /var/tmp /var/tmp/mplconfig && exec sleep infinity",
+            ],
+            "volumes": [
+                f".:/tests{ro_suffix}",
+                "verifier_ws:/workspace",
+                "verifier_tmp:/var/tmp",
+            ],
+        }
+    )
     return {
         "services": {
-            "main": {
-                "image": VERIFIER_IMAGE,
-                "network_mode": VERIFIER_NETWORK_MODE,
-                "environment": dict(ver_env),
-                "command": [
-                    "bash",
-                    "-lc",
-                    "mkdir -p /var/tmp/mplconfig && chmod 1777 /var/tmp /var/tmp/mplconfig && exec sleep infinity",
-                ],
-                "volumes": [
-                    ".:/tests:ro,z",
-                    "verifier_ws:/workspace",
-                    "verifier_tmp:/var/tmp",
-                ],
-            }
+            "main": main_service,
         },
         "volumes": {
             "verifier_ws": {},
@@ -940,6 +995,13 @@ def _stage_skills_and_workspace(
             exported_skills_dir / "agents" / "opencode",
             seed_ws / ".opencode" / "agents",
         )
+        if (exported_skills_dir / "agents" / "opencode" / "orchestrate.md").is_file():
+            oc_ws_cfg = seed_ws / "opencode.json"
+            oc_ws_cfg.write_text(
+                json.dumps({"default_agent": "orchestrate"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(oc_ws_cfg, 0o644)
 
     return True
 
@@ -1018,6 +1080,8 @@ def compile_variant(
     pack: PackConfig | None = None,
     analyst_sha: str | None = None,
     include_pack_in_name: bool = False,
+    engine: str = "podman",
+    platform: str | None = None,
 ) -> Path:
     """Compile a single Harbor task directory under ``output_dir``."""
     reject_slash_tmp(output_dir, label="output_dir")
@@ -1081,6 +1145,8 @@ def compile_variant(
         has_calibrators_ms=spec.input_calibrators_ms is not None,
         sidecar_image=eff_pack.sidecar_image,
         mcp_ports=eff_pack.mcp_ports,
+        engine=engine,
+        platform=platform,
     )
     _write_text_file(
         env_dir / "docker-compose.yaml",
@@ -1109,6 +1175,11 @@ def compile_variant(
     tests_dir = variant_dir / "tests"
     tests_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(tests_dir, 0o755)
+
+    if spec.grader == "guide":
+        return _write_guide_tests(
+            spec, tests_dir, engine=engine, platform=platform, variant_dir=variant_dir
+        )
 
     if spec.extract_config_json is not None and spec.rubric_path is not None:
         _write_text_file(tests_dir / "extract_config.json", spec.extract_config_json)
@@ -1157,12 +1228,42 @@ def compile_variant(
         "--workspace /workspace --tests-dir /tests --log-dir /logs/verifier\n"
     )
     _write_text_file(tests_dir / "test.sh", test_sh, mode=0o755)
-    verifier_compose = _build_verifier_compose(verifier_cpus=spec.effective_verifier_cpus)
+    verifier_compose = _build_verifier_compose(
+        verifier_cpus=spec.effective_verifier_cpus,
+        engine=engine,
+        platform=platform,
+    )
     _write_text_file(
         tests_dir / "docker-compose.yaml",
         yaml.safe_dump(verifier_compose, sort_keys=False),
     )
 
+    return variant_dir
+
+
+def _write_guide_tests(
+    spec: TaskSpec, tests_dir: Path, *, engine: str, platform: str | None, variant_dir: Path
+) -> Path:
+    """tests/ for a guide-graded task: the reference bundle, task.json and a test.sh calling grading.guide.runner."""
+    assert spec.reference_dir is not None
+    _hardlink_tree(spec.reference_dir, tests_dir)
+    _write_text_file(
+        tests_dir / "task.json", json.dumps({"task_id": spec.task_id, "stage": spec.stage}) + "\n"
+    )
+    test_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'export OMP_NUM_THREADS="${{OMP_NUM_THREADS:-{spec.effective_verifier_cpus}}}"\n'
+        "/opt/casa-venv/bin/python -m radio_bench.grading.guide.runner "
+        "--workspace /workspace --tests-dir /tests --log-dir /logs/verifier\n"
+    )
+    _write_text_file(tests_dir / "test.sh", test_sh, mode=0o755)
+    verifier_compose = _build_verifier_compose(
+        verifier_cpus=spec.effective_verifier_cpus, engine=engine, platform=platform
+    )
+    _write_text_file(
+        tests_dir / "docker-compose.yaml", yaml.safe_dump(verifier_compose, sort_keys=False)
+    )
     return variant_dir
 
 
@@ -1226,11 +1327,46 @@ _STANDARD_CALIBRATORS = frozenset(
 )
 
 
-def find_split_leakage(specs: Sequence[TaskSpec], skills_dir: Path) -> list[str]:
-    """Return `file: name` hits where a non-dev suite's target or phase-cal name appears in skills.
+# OBSERVATION::PROJECT placeholders seen in shipped MSs (ALMA guide data, simulator output).
+_PLACEHOLDER_PROJECTS = frozenset({"T.B.D.", "CASA SIMULATION"})
+# Coordinate-style name: `G55.7+3.4` -> `G55`, `J1925+2106` -> `J1925`.
+_COORD_SUFFIX_RE = re.compile(r"^([^.+\-]+)[.+\-][\d.+\-]*\d$")
 
-    Standard calibrators (the VLA primary set, plus names in any suite's flux/bandpass/pol
-    roles) are exempt, since skills legitimately name them.
+
+def _same_sha(a: str, b: str) -> bool:
+    """True when two git shas (short or full) name the same commit."""
+    a, b = a.strip().lower(), b.strip().lower()
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
+
+
+def mcp_tools_list_path(skills_root: Path, pack_id: str) -> Path:
+    """Where the sidecar smoke persists the pack's MCP tools/list output (beside exported skills)."""
+    return skills_root / f"mcp_tools_{pack_id}.json"
+
+
+@functools.lru_cache(maxsize=64)
+def _ms_project_codes(input_ms: str) -> tuple[str, ...]:
+    """Distinct non-empty OBSERVATION::PROJECT values of `input_ms` (empty if no OBSERVATION)."""
+    obs = Path(input_ms) / "OBSERVATION"
+    if not (obs / "table.dat").is_file():
+        return ()
+    from radio_bench.grading.extractors.common import open_ro_table
+
+    with open_ro_table(obs) as tb:
+        vals = tb.getcol("PROJECT")
+    return tuple(sorted({str(v).strip() for v in vals if str(v).strip()}))
+
+
+def find_split_leakage(
+    specs: Sequence[TaskSpec], skills_dir: Path, mcp_tools_file: Path | None = None
+) -> list[str]:
+    """Return `file: term` hits where a non-dev suite's dataset name appears in skills or MCP tools.
+
+    Terms: target and phase-cal names, their coordinate short form (`G55.7+3.4` -> `G55`, at
+    least 3 characters), and the input MS OBSERVATION::PROJECT values. Standard calibrators
+    (the VLA primary set, plus names in any suite's flux/bandpass/pol roles) are exempt, since
+    skills legitimately name them. `mcp_tools_file` (sidecar tools/list JSON) is scanned as text
+    when it exists.
     """
     leak_names: set[str] = set()
     exempt: set[str] = set(_STANDARD_CALIBRATORS)
@@ -1243,16 +1379,30 @@ def find_split_leakage(specs: Sequence[TaskSpec], skills_dir: Path) -> list[str]
         if spec.split != "dev":
             for key in ("targets", "phase_cal"):
                 leak_names.update(str(n).strip() for n in roles.get(key) or [] if str(n).strip())
+            input_ms = getattr(spec, "input_ms", None)
+            if input_ms is not None:
+                leak_names.update(
+                    c
+                    for c in _ms_project_codes(str(input_ms))
+                    if c.upper() not in _PLACEHOLDER_PROJECTS
+                )
+    for n in list(leak_names):
+        m = _COORD_SUFFIX_RE.match(n)
+        if m and len(m.group(1)) >= 3:
+            leak_names.add(m.group(1))
     names = sorted(n for n in leak_names if n.upper() not in exempt)
-    if not names or not skills_dir.is_dir():
+    if not names:
         return []
+    files = sorted(skills_dir.rglob("*.md")) if skills_dir.is_dir() else []
+    if mcp_tools_file is not None and mcp_tools_file.is_file():
+        files.append(mcp_tools_file)
     patterns = {
         n: re.compile(rf"(?<![\w+-]){re.escape(n)}(?![\w+-])", re.IGNORECASE) for n in names
     }
     hits: list[str] = []
-    for md in sorted(skills_dir.rglob("*.md")):
-        text = md.read_text(encoding="utf-8", errors="replace")
-        hits.extend(f"{md}: {n}" for n, pat in patterns.items() if pat.search(text))
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits.extend(f"{path}: {n}" for n, pat in patterns.items() if pat.search(text))
     return hits
 
 
@@ -1313,8 +1463,21 @@ def build_all_tasks(
         if not specs:
             raise FileNotFoundError("No tasks loaded from suites/*/suite.toml")
 
-    for _p_cfg, p_skills_dir, _p_sha in pack_bundles:
-        leaks = find_split_leakage(specs, p_skills_dir)
+    for p_cfg, p_skills_dir, p_sha in pack_bundles:
+        tools_file: Path | None = mcp_tools_list_path(eff_skills_dir, p_cfg.pack_id)
+        try:
+            tools_sha = str(
+                json.loads(tools_file.read_text(encoding="utf-8")).get("analyst_sha") or ""
+            )
+        except (OSError, ValueError, AttributeError):
+            tools_sha = None
+        if tools_sha is None:
+            print(f"WARNING: MCP tool schemas not leak-scanned, missing or unreadable {tools_file}")
+            tools_file = None
+        elif not _same_sha(tools_sha, p_sha):
+            print(f"WARNING: MCP tool schemas not leak-scanned, {tools_file} is from another sha")
+            tools_file = None
+        leaks = find_split_leakage(specs, p_skills_dir, tools_file)
         if leaks:
             raise ValueError(
                 "Reference/held-out dataset names found in exported skills:\n" + "\n".join(leaks)
@@ -1345,6 +1508,8 @@ def build_all_tasks(
                     pack=p_cfg,
                     analyst_sha=p_sha,
                     include_pack_in_name=include_pack_in_name,
+                    engine=resolved_cfg.engine,
+                    platform=resolved_cfg.platform,
                 )
                 emitted.append(variant_dir.name)
                 by_suite[spec.suite] = by_suite.get(spec.suite, 0) + 1

@@ -1,0 +1,72 @@
+# Shared base, not published. Built first; the three containers start from it.
+Bootstrap: docker
+From: docker.io/library/debian:trixie-slim
+
+%setup
+    mkdir -p "${APPTAINER_ROOTFS}/cvmfs"
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive UV_PYTHON_INSTALL_DIR=/opt/uv-python
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl git bash xz-utils zstd tar procps util-linux \
+        libgfortran5 libgomp1 libquadmath0 libstdc++6 libx11-6 libglib2.0-0
+    rm -rf /var/lib/apt/lists/*
+    mkdir -p /etc/casa /opt/casa-data /opt/uv-python /var/tmp/mplconfig /workspace
+    chmod 1777 /var/tmp/mplconfig
+
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    uv python install 3.12
+    uv venv --python 3.12 /opt/casa-venv
+    # Exact package list of localhost/radio-bench-casa-base:latest
+    uv pip install --no-cache --no-deps --python /opt/casa-venv/bin/python \
+        annotated-types==0.8.0 astropy==8.0.3 astropy-iers-data==0.2026.11.16.0.37.44 \
+        backports-shutil-get-terminal-size==1.0.0 bdsf==1.14.1 casaconfig==1.5.2 \
+        casatasks==6.7.6.14 casatools==6.7.6.14 certifi==2026.10.23 contourpy==1.4.0 \
+        cycler==0.12.1 fonttools==4.68.0 kiwisolver==1.5.1 matplotlib==3.11.2 \
+        numpy==2.5.5 packaging==26.3 pandas==3.1.1 pillow==13.0.0 pydantic==2.14.4 \
+        pydantic-core==2.50.5 pyerfa==2.0.1.5 pyparsing==3.3.3 python-dateutil==4.0.0 \
+        pyyaml==6.0.3 scipy==1.18.1 six==1.17.0 typing-extensions==4.16.0 \
+        typing-inspection==0.4.5 tzdata==2026.6
+    for lib in libssl.so.3 libldap.so.2 liblber.so.2 libcurl.so.4; do
+        if [ -e "/usr/lib/x86_64-linux-gnu/$lib" ]; then
+            ln -sf "/usr/lib/x86_64-linux-gnu/$lib" \
+                "/opt/casa-venv/lib/python3.12/site-packages/casatools/__casac__/lib/$lib"
+        fi
+    done
+
+    printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata_auto_update = False\nmeasures_auto_update = False\n' > /etc/casa/config.py
+    # Same CASA data versions as localhost/radio-bench-casa-base:latest
+    CASASITECONFIG=/etc/casa/config.py /opt/casa-venv/bin/python -c "
+from casaconfig import pull_data, measures_update
+pull_data('/opt/casa-data', version='casarundata-2026.10.27-1.tar.gz')
+measures_update('/opt/casa-data', version='./WSRT_Measures_20261119-151507.ztar')
+"
+    grep -q 'casarundata-2026.10.27-1.tar.gz' /opt/casa-data/readme.txt
+    grep -q 'WSRT_Measures_20261119-151507' /opt/casa-data/geodetic/readme.txt
+
+    ln -sfn /opt/casa-venv/bin/python /usr/local/bin/python
+    ln -sfn /opt/casa-venv/bin/python3 /usr/local/bin/python3
+    useradd -m -u 1000 -s /bin/bash analyst
+    mkdir -p /root/.casa /home/analyst/.casa
+    for h in /root /home/analyst; do
+        ln -sfn /opt/casa-data $h/.casa/data
+        cp /etc/casa/config.py $h/.casa/config.py
+    done
+    chown -R analyst:analyst /home/analyst/.casa /workspace
+    chmod -R a+rX /opt/casa-data /opt/casa-venv /opt/uv-python /etc/casa
+    cd /var/tmp
+    CASASITECONFIG=/etc/casa/config.py /opt/casa-venv/bin/python -c "import bdsf, casatools, casatasks, six; assert casatools.measures().observatory('VLA')"
+    rm -f /var/tmp/casa-*.log
+
+%environment
+    export PATH="/opt/casa-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    export LANG=C.UTF-8 LC_ALL=C.UTF-8
+    export CASASITECONFIG="${CASASITECONFIG:-/etc/casa/config.py}"
+    export TMPDIR="${TMPDIR:-/var/tmp}"
+    export MPLCONFIGDIR="${MPLCONFIGDIR:-/var/tmp/mplconfig}"
+    export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+    export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"

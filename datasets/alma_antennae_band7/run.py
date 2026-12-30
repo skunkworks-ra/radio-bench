@@ -343,6 +343,10 @@ def render_and_run(
         sys.exit("compiled task dirs missing (run `tasks` first):\n" + "\n".join(missing))
     paths["jobs_out"].mkdir(parents=True, exist_ok=True)
     out_yaml.write_text(yaml.safe_dump(job, sort_keys=False), encoding="utf-8")
+    if oracle:
+        from radio_bench.render_jobs import move_aside_job_dir
+
+        move_aside_job_dir(out_yaml)
     run_cmd(run_cmd_list, dry_run=False)
 
 
@@ -356,6 +360,11 @@ def cmd_oracle(args: argparse.Namespace, paths: dict[str, Path]) -> None:
         model_keys=[],
         n_attempts=1,
     )
+    if not args.dry_run:
+        from radio_bench.render_jobs import oracle_gate
+
+        if oracle_gate(paths["jobs_out"] / f"oracle_{SUITE_ID}.yaml") != 0:
+            raise SystemExit("oracle gate failed: not every trial passed")
 
 
 def cmd_eval(args: argparse.Namespace, paths: dict[str, Path]) -> None:

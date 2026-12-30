@@ -12,8 +12,27 @@ prompts_dir = "./task_specs"
 casa_data_dir = "~/.casa/data"
 
 [runtime]
-docker_host = "unix:///run/user/${UID}/podman/podman.sock"
 container_tmpdir = "./.work/podman_tmp"
+
+[runtime.linux]
+engine = "podman"
+docker_host = "unix:///run/user/${UID}/podman/podman.sock"
+
+[runtime.darwin]
+engine = "docker"
+docker_host = "auto"
+platform = "linux/amd64"
+
+# Pick your user in bench.local.toml: [chtc] chtc_user = "<name>"
+[chtc]
+# radio-bench commit the cluster containers were built from; update after each build.
+image_commit = "13a91c3"
+
+[chtc.users.preshanth]
+osdf_root = "osdf:///path-facility/data/preshanth.jagannathan"
+
+[chtc.users.krishna]
+osdf_root = "osdf:///path-facility/data/srikrishna.sekhar"
 
 [packs.ra_00a11ea]
 description = "Frozen v0.1 radio-analyst baseline"
@@ -27,4 +46,11 @@ description = "Conditional pre-flight + rescue-reviewer scientist loop"
 analyst_src = "../radio-analyst-rescue"
 analyst_ref = "HEAD"
 sidecar_image = "localhost/radio-bench-mcp-sidecar:ra_rescue"
+mcp_ports = { ms-inspect = 8000, ms-modify = 8001, ms-create = 8002 }
+
+[packs.ra_7bbee6c]
+description = "radio-analyst orchestrator-opt (7bbee6c)"
+analyst_src = "https://github.com/skunkworks-ra/radio-analyst.git"
+analyst_ref = "7bbee6c"
+sidecar_image = "localhost/radio-bench-mcp-sidecar:7bbee6c"
 mcp_ports = { ms-inspect = 8000, ms-modify = 8001, ms-create = 8002 }

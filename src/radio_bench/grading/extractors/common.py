@@ -10,6 +10,7 @@ import math
 import os
 import re
 import struct
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,28 +76,37 @@ _MS_SUBTABLE_NAMES: frozenset[str] = frozenset(
 )
 
 
+def _running_in_container() -> bool:
+    """Return True when running inside a Docker, Podman, or Apptainer/Singularity container."""
+    return (
+        Path("/.dockerenv").exists()
+        or Path("/run/.containerenv").exists()
+        or bool(os.environ.get("APPTAINER_CONTAINER", "").strip())
+        or bool(os.environ.get("SINGULARITY_CONTAINER", "").strip())
+    )
+
+
 def resolve_scratch_root(scratch_root: Path | None = None) -> Path:
     """Resolve a writable scratch root strictly outside `/tmp`."""
+    from radio_bench.config import is_under_slash_tmp, load_bench_config, reject_slash_tmp
+
     if scratch_root is not None:
-        resolved = Path(scratch_root).resolve()
-        if str(resolved) == "/tmp" or str(resolved).startswith("/tmp/"):
-            raise ValueError(f"scratch_root must never use /tmp: {resolved}")
+        resolved = reject_slash_tmp(scratch_root, label="scratch_root")
         resolved.mkdir(parents=True, exist_ok=True)
         return resolved
 
     env_tmp = os.environ.get("TMPDIR", "").strip()
-    if env_tmp and env_tmp != "/tmp" and not env_tmp.startswith("/tmp/"):
+    if env_tmp and not is_under_slash_tmp(env_tmp):
         cand = Path(env_tmp).resolve()
-        if str(cand) != "/tmp" and not str(cand).startswith("/tmp/"):
+        if not is_under_slash_tmp(cand):
             cand.mkdir(parents=True, exist_ok=True)
             return cand
 
-    var_tmp = Path("/var/tmp/radio-bench-verifier")
-    if Path("/var/tmp").exists() and os.access("/var/tmp", os.W_OK):
-        var_tmp.mkdir(parents=True, exist_ok=True)
-        return var_tmp
-
-    from radio_bench.config import load_bench_config
+    if _running_in_container():
+        var_tmp = Path("/var/tmp/radio-bench-verifier")
+        if Path("/var/tmp").exists() and os.access("/var/tmp", os.W_OK):
+            var_tmp.mkdir(parents=True, exist_ok=True)
+            return var_tmp
 
     cfg_tmp = load_bench_config().tmp_dir
     cfg_tmp.mkdir(parents=True, exist_ok=True)
@@ -144,10 +154,16 @@ def has_active_table_lock(table_dir: Path) -> bool:
         except OSError:
             continue
         try:
-            # Linux x86_64 struct flock: l_type(h), l_whence(h), l_start(q), l_len(q), l_pid(i)
-            probe = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
-            res = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
-            l_type = struct.unpack("hhqqi", res)[0]
+            if sys.platform == "darwin":
+                # Darwin struct flock: l_start(q), l_len(q), l_pid(i), l_type(h), l_whence(h)
+                probe = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+                res = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
+                l_type = struct.unpack("qqihh", res)[3]
+            else:
+                # Linux x86_64 struct flock: l_type(h), l_whence(h), l_start(q), l_len(q), l_pid(i)
+                probe = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+                res = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
+                l_type = struct.unpack("hhqqi", res)[0]
             if l_type != fcntl.F_UNLCK:
                 return True
         except OSError:
@@ -1045,3 +1061,35 @@ def target_parallel_hand_retention(
             unflg += int(np.sum(~eff))
             total += int(eff.size)
     return float(unflg / total) if total > 0 else None
+
+
+def read_ddid_corr_types(ms_path: Path) -> dict[int, list[int]]:
+    """Map `DATA_DESC_ID -> CORR_TYPE` codes via `DATA_DESCRIPTION` and `POLARIZATION`."""
+    with open_ro_table(ms_path / "DATA_DESCRIPTION") as dd:
+        ddid_pol = [int(x) for x in dd.getcol("POLARIZATION_ID")]
+    with open_ro_table(ms_path / "POLARIZATION") as pt:
+        pol_corr = [
+            [int(c) for c in np.asarray(pt.getcell("CORR_TYPE", i)).ravel()]
+            for i in range(int(pt.nrows()))
+        ]
+    return {ddid: pol_corr[pid] for ddid, pid in enumerate(ddid_pol)}
+
+
+def ms_has_field_with_column(ms_path: Path, field_name: str, column: str) -> bool:
+    """True when `ms_path` exists, has `column`, and has at least one row on `field_name`."""
+    if not field_name or not (ms_path / "table.dat").is_file():
+        return False
+    fid = resolve_field_id_by_name(ms_path, field_name)
+    if fid is None:
+        return False
+    with open_ro_table(ms_path) as tb:
+        if column not in tb.colnames():
+            return False
+        sub = tb.query(f"FIELD_ID == {int(fid)}")
+        try:
+            return int(sub.nrows()) > 0
+        finally:
+            with contextlib.suppress(Exception):
+                sub.close()
+            with contextlib.suppress(Exception):
+                sub.done()

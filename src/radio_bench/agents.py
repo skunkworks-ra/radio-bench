@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import re
 import shlex
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +19,8 @@ from harbor.agents.installed.base import (
     ApiResponseStalledError,
     NonZeroAgentExitCodeError,
 )
-from harbor.agents.installed.opencode import OpenCode
+from harbor.agents.installed.opencode import OpenCode, OpenCodeOptions
+from pydantic import Field
 
 from radio_bench.analysis._trace import extract_agent_runtime_diagnostics
 
@@ -74,6 +77,14 @@ def _extract_last_session_and_retry_after(log_path: Path | None) -> tuple[str | 
     return session_id, retry_after_sec
 
 
+class RadioBenchOpenCodeOptions(OpenCodeOptions):
+    request_cooldown_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Minimum seconds between consecutive upstream LLM HTTP requests.",
+    )
+
+
 class RadioBenchOpenCode(OpenCode):
     """OpenCode agent wrapper with fast pre-installed check, in-place 429 resume, and retry mapping.
 
@@ -81,15 +92,26 @@ class RadioBenchOpenCode(OpenCode):
     and downstream analysis/pricing remain identical to stock Harbor OpenCode.
     """
 
+    options_model = RadioBenchOpenCodeOptions
+    options: RadioBenchOpenCodeOptions
+
+    _PROXY_PORT = 18999
+    _PROXY_SCRIPT_PATH = "/var/tmp/rb_llm_cooldown_proxy.py"
+    _PROXY_PID_PATH = "/var/tmp/rb_llm_cooldown_proxy.pid"
+    _PROXY_READY_PATH = "/var/tmp/rb_llm_cooldown_proxy.ready"
+    _PROXY_LOG_PATH = "/var/tmp/rb_llm_cooldown_proxy.log"
+
     def __init__(
         self,
         *args: Any,
         rate_limit_max_resumes: int = _DEFAULT_RATE_LIMIT_MAX_RESUMES,
         rate_limit_base_wait_sec: float = _DEFAULT_RATE_LIMIT_BASE_WAIT_SEC,
         rate_limit_max_wait_sec: float = _DEFAULT_RATE_LIMIT_MAX_WAIT_SEC,
+        request_cooldown_sec: float = 0.0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, request_cooldown_sec=request_cooldown_sec, **kwargs)
+        self._request_cooldown_sec = max(0.0, float(request_cooldown_sec or 0.0))
         self._rate_limit_max_resumes = max(0, int(rate_limit_max_resumes))
         self._rate_limit_base_wait_sec = max(0.0, float(rate_limit_base_wait_sec))
         self._rate_limit_max_wait_sec = max(
@@ -149,6 +171,43 @@ class RadioBenchOpenCode(OpenCode):
             return exc
         return None
 
+    async def _start_cooldown_proxy(
+        self,
+        environment: BaseEnvironment,
+        upstream_base_url: str,
+    ) -> str:
+        """Start the in-container HTTP pacing proxy and return its localhost base URL."""
+        proxy_src = (Path(__file__).resolve().parent / "_cooldown_proxy.py").read_bytes()
+        b64 = base64.b64encode(proxy_src).decode("ascii")
+        parsed = urllib.parse.urlsplit(upstream_base_url)
+        upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
+        path_suffix = parsed.path or ""
+
+        start_cmd = (
+            f"rm -f {self._PROXY_READY_PATH} {self._PROXY_PID_PATH}; "
+            f"printf '%s' {shlex.quote(b64)} | base64 -d > {self._PROXY_SCRIPT_PATH} && "
+            f"nohup /opt/casa-venv/bin/python -u {self._PROXY_SCRIPT_PATH} "
+            f"--upstream {shlex.quote(upstream_origin)} "
+            f"--port {self._PROXY_PORT} "
+            f"--cooldown {self._request_cooldown_sec} "
+            f"--ready-file {self._PROXY_READY_PATH} "
+            f">{self._PROXY_LOG_PATH} 2>&1 </dev/null & "
+            f"echo $! > {self._PROXY_PID_PATH}; "
+            f"for _ in $(seq 1 50); do [ -f {self._PROXY_READY_PATH} ] && exit 0; sleep 0.1; done; "
+            f"cat {self._PROXY_LOG_PATH} >&2; exit 1"
+        )
+        await self.exec_as_agent(environment, command=start_cmd)
+        return f"http://127.0.0.1:{self._PROXY_PORT}{path_suffix}"
+
+    async def _stop_cooldown_proxy(self, environment: BaseEnvironment) -> None:
+        stop_cmd = (
+            f"if [ -f {self._PROXY_PID_PATH} ]; then "
+            f"kill $(cat {self._PROXY_PID_PATH}) 2>/dev/null || true; "
+            f"fi; rm -f {self._PROXY_PID_PATH} {self._PROXY_READY_PATH}"
+        )
+        with contextlib.suppress(Exception):
+            await self.exec_as_agent(environment, command=stop_cmd)
+
     async def install(self, environment: BaseEnvironment) -> None:
         """Skip slow runtime nvm/npm installation when matching ``opencode`` and ``stdbuf`` exist."""
         check_cmd = (
@@ -199,57 +258,77 @@ class RadioBenchOpenCode(OpenCode):
         context: AgentContext,
     ) -> None:
         caught_exc: Exception | None = None
+        orig_base_url = self._base_url
+        proxy_started = False
+        # Proxy stays up until the last 429 resume: opencode.json points at it.
         try:
-            await super().run(instruction, environment, context)
-        except (NonZeroAgentExitCodeError, ApiError) as exc:
-            caught_exc = exc
+            try:
+                upstream_base = self._execution_base_url
+                if self._request_cooldown_sec > 0.0 and upstream_base:
+                    local_base = await self._start_cooldown_proxy(environment, upstream_base)
+                    self._base_url = local_base
+                    proxy_started = True
+                    self.logger.info(
+                        "Routing OpenCode requests through localhost cooldown proxy "
+                        "(cooldown=%.1fs -> %s).",
+                        self._request_cooldown_sec,
+                        upstream_base,
+                    )
+                await super().run(instruction, environment, context)
+            except (NonZeroAgentExitCodeError, ApiError) as exc:
+                caught_exc = exc
 
-        # With auto_mounting=False (Podman default), /logs/agent/opencode.txt is not
-        # synced onto the host until after run() returns (and --resume runs may leave
-        # a stale host copy). Refresh it when unmounted, preserving any existing host
-        # copy if download_file fails.
-        host_log = await self._sync_host_log(environment)
-
-        diag = extract_agent_runtime_diagnostics(
-            host_log if host_log.is_file() else None,
-            exc_type=type(caught_exc).__name__ if caught_exc is not None else None,
-            exc_msg=str(caught_exc) if caught_exc is not None else None,
-        )
-
-        # Wait out transient HTTP 429 rate limits by resuming the existing OpenCode
-        # session inside the live container instead of tearing down and restarting cold.
-        rate_limit_resumes = 0
-        while (
-            diag["agent_exit_status"] == "provider_api_error"
-            and diag["provider_error_kind"] == "rate_limit_429"
-            and rate_limit_resumes < self._rate_limit_max_resumes
-        ):
-            session_id, retry_after_sec = _extract_last_session_and_retry_after(host_log)
-            if not session_id:
-                break
-            rate_limit_resumes += 1
-            backoff_sec = min(
-                self._rate_limit_base_wait_sec * (2 ** (rate_limit_resumes - 1)),
-                self._rate_limit_max_wait_sec,
-            )
-            wait_sec = max(backoff_sec, retry_after_sec)
-            self.logger.warning(
-                "Upstream HTTP 429 rate limit on session %s (in-place resume %d/%d); "
-                "waiting %.1fs before resuming existing OpenCode session.",
-                session_id,
-                rate_limit_resumes,
-                self._rate_limit_max_resumes,
-                wait_sec,
-            )
-            if wait_sec > 0.0:
-                await asyncio.sleep(wait_sec)
-            caught_exc = await self._resume_session_in_place(environment, session_id)
+            # With auto_mounting=False (Podman default), /logs/agent/opencode.txt is not
+            # synced onto the host until after run() returns (and --resume runs may leave
+            # a stale host copy). Refresh it when unmounted, preserving any existing host
+            # copy if download_file fails.
             host_log = await self._sync_host_log(environment)
+
             diag = extract_agent_runtime_diagnostics(
                 host_log if host_log.is_file() else None,
                 exc_type=type(caught_exc).__name__ if caught_exc is not None else None,
                 exc_msg=str(caught_exc) if caught_exc is not None else None,
             )
+
+            # Wait out transient HTTP 429 rate limits by resuming the existing OpenCode
+            # session inside the live container instead of tearing down and restarting cold.
+            rate_limit_resumes = 0
+            while (
+                diag["agent_exit_status"] == "provider_api_error"
+                and diag["provider_error_kind"] == "rate_limit_429"
+                and rate_limit_resumes < self._rate_limit_max_resumes
+            ):
+                session_id, retry_after_sec = _extract_last_session_and_retry_after(host_log)
+                if not session_id:
+                    break
+                rate_limit_resumes += 1
+                backoff_sec = min(
+                    self._rate_limit_base_wait_sec * (2 ** (rate_limit_resumes - 1)),
+                    self._rate_limit_max_wait_sec,
+                )
+                wait_sec = max(backoff_sec, retry_after_sec)
+                self.logger.warning(
+                    "Upstream HTTP 429 rate limit on session %s (in-place resume %d/%d); "
+                    "waiting %.1fs before resuming existing OpenCode session.",
+                    session_id,
+                    rate_limit_resumes,
+                    self._rate_limit_max_resumes,
+                    wait_sec,
+                )
+                if wait_sec > 0.0:
+                    await asyncio.sleep(wait_sec)
+                caught_exc = await self._resume_session_in_place(environment, session_id)
+                host_log = await self._sync_host_log(environment)
+                diag = extract_agent_runtime_diagnostics(
+                    host_log if host_log.is_file() else None,
+                    exc_type=type(caught_exc).__name__ if caught_exc is not None else None,
+                    exc_msg=str(caught_exc) if caught_exc is not None else None,
+                )
+        finally:
+            self._base_url = orig_base_url
+            if proxy_started:
+                await self._stop_cooldown_proxy(environment)
+
         if diag["decoder_collapse"]:
             msg = (
                 "Upstream model decoder collapse detected "

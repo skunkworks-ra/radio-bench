@@ -68,6 +68,7 @@ from radio_bench.config import (  # noqa: E402
     add_config_cli_args,
     config_from_cli_args,
     load_bench_config,
+    reject_slash_tmp,
 )
 
 SYNTH_SEED = 20261113
@@ -85,11 +86,7 @@ def __getattr__(name: str) -> Any:
 
 
 def _reject_tmp_path(path: Path, label: str) -> Path:
-    resolved = path.resolve()
-    s = str(resolved)
-    if s == "/tmp" or s.startswith("/tmp/"):
-        raise ValueError(f"{label} must never reside under /tmp: {resolved}")
-    return resolved
+    return reject_slash_tmp(path, label=label)
 
 
 def _dir_size_mb(path: Path) -> float:
@@ -1363,6 +1360,7 @@ def build_synthetic_suite(
             cal_checkpoint_ms=s1_cal_ms,
             masks_npz=masks_npz,
         )
+        stage_s1_calibrators_ms(s1_cal_ms, out_dir / "s1_calibrate" / "calibrators.ms")
         shutil.copy2(target_vis_npz, out_dir / "s1_calibrate" / "true_target_vis.npz")
 
         s1_img_ms = out_dir / "s1_image" / "input.ms"

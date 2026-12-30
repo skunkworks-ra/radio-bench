@@ -430,7 +430,16 @@ def cmd_oracle(args: argparse.Namespace) -> None:
         model_keys=[],
         n_attempts=1,
     )
+    if not args.dry_run:
+        from radio_bench.render_jobs import move_aside_job_dir
+
+        move_aside_job_dir(job)
     run_job(args, job)
+    if not args.dry_run:
+        from radio_bench.render_jobs import oracle_gate
+
+        if oracle_gate(job) != 0:
+            raise SystemExit("oracle gate failed: not every trial passed")
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
