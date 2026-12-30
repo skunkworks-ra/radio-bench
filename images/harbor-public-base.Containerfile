@@ -4,7 +4,7 @@
 # 1. Zero proprietary binaries (NO claude, NO opencode) -- Harbor installs its own harness.
 # 2. Zero grading or MCP code (NO radio_bench, NO radio-analyst) -- tests/ mounts grader only at verify time.
 # 3. NRAO-independent offline CASA measures/rundata:
-#    - CASA_DATA_SOURCE=pypi  (default): installs `casadata` from PyPI (files.pythonhosted.org),
+#    - CASA_DATA_SOURCE=pypi  (default): `casadata` from PyPI plus Earth-rotation tables from ASTRON,
 #      requiring zero connectivity to go.nrao.edu.
 #    - CASA_DATA_SOURCE=local: copies a pre-staged `casa-data/` directory from the build context.
 ARG CASA_DATA_SOURCE=pypi
@@ -55,8 +55,18 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
     && chmod -R a+rX /opt/casa-venv /opt/uv-python
 
 FROM casa-core AS casa-data-pypi
-RUN uv pip install --no-cache --python /opt/casa-venv/bin/python "casadata>=2025.9.0" \
-    && /opt/casa-venv/bin/python -c "import casadata, os, shutil; shutil.rmtree('/opt/casa-data', ignore_errors=True); os.symlink(casadata.datapath, '/opt/casa-data')"
+# CASA data from PyPI, Earth-rotation and leap-second tables from ASTRON; nothing from NRAO.
+# The same step, with the reasons, is in images/apptainer/casa-base.def.
+RUN printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata_auto_update = False\nmeasures_auto_update = False\n' > /etc/casa/config.py \
+    && uv pip install --no-cache --no-deps --target /opt/casadata-wheel casadata==2025.9.22 \
+    && rm -rf /opt/casa-data \
+    && mv /opt/casadata-wheel/casadata/__data__ /opt/casa-data \
+    && rm -rf /opt/casadata-wheel \
+    && /opt/casa-venv/bin/python -c "from casaconfig import measures_update; measures_update('/opt/casa-data', version='./WSRT_Measures_20261119-151507.ztar', measures_site='https://iers.astron.nl/', force=True)" \
+    && grep -q 'WSRT_Measures_20261119-151507' /opt/casa-data/geodetic/readme.txt \
+    && dirs="$(cd /opt/casa-data && ls -d */)" \
+    && printf '# casadata wheel from PyPI\nversion : casadata-2025.9.22\ndate : 2025-09-22\n#\n# manifest\n%s\n' "$dirs" > /opt/casa-data/readme.txt \
+    && chmod -R a+rX /opt/casa-data
 
 FROM casa-core AS casa-data-local
 COPY casa-data /opt/casa-data

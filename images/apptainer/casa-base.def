@@ -37,14 +37,21 @@ From: docker.io/library/debian:trixie-slim
     done
 
     printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata_auto_update = False\nmeasures_auto_update = False\n' > /etc/casa/config.py
-    # Same CASA data versions as localhost/radio-bench-casa-base:latest
+    # CASA data from PyPI, Earth-rotation and leap-second tables from ASTRON; nothing from NRAO.
+    # The PyPI leap-second table alone is too old: CASA logs SEVERE on every measures call.
+    # ASTRON keeps about 10 weeks of files: if the pinned one is gone, use a newer one.
+    uv pip install --no-cache --no-deps --target /opt/casadata-wheel casadata==2025.9.22
+    rm -rf /opt/casa-data
+    mv /opt/casadata-wheel/casadata/__data__ /opt/casa-data
+    rm -rf /opt/casadata-wheel
     CASASITECONFIG=/etc/casa/config.py /opt/casa-venv/bin/python -c "
-from casaconfig import pull_data, measures_update
-pull_data('/opt/casa-data', version='casarundata-2026.10.27-1.tar.gz')
-measures_update('/opt/casa-data', version='./WSRT_Measures_20261119-151507.ztar')
+from casaconfig import measures_update
+measures_update('/opt/casa-data', version='./WSRT_Measures_20261119-151507.ztar', measures_site='https://iers.astron.nl/', force=True)
 "
-    grep -q 'casarundata-2026.10.27-1.tar.gz' /opt/casa-data/readme.txt
     grep -q 'WSRT_Measures_20261119-151507' /opt/casa-data/geodetic/readme.txt
+    # Without this file every CASA import prints a "not being maintained" notice.
+    dirs=$(cd /opt/casa-data && ls -d */)
+    printf '# casadata wheel from PyPI\nversion : casadata-2025.9.22\ndate : 2025-09-22\n#\n# manifest\n%s\n' "$dirs" > /opt/casa-data/readme.txt
 
     ln -sfn /opt/casa-venv/bin/python /usr/local/bin/python
     ln -sfn /opt/casa-venv/bin/python3 /usr/local/bin/python3

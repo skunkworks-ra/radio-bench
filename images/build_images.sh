@@ -157,11 +157,7 @@ trap cleanup EXIT
 STAGE_ROOT="$(mktemp -d "$CONTAINER_TMPDIR/image_stage.XXXXXX")"
 
 if [ "$VERIFIER_ONLY" -eq 0 ] && [ "$SIDECAR_ONLY" -eq 0 ]; then
-    echo "[build_images] Staging CASA measures data from ${HOST_CASA_DATA}..."
     mkdir -p "$STAGE_ROOT/casa_ctx"
-    cp -RL "$HOST_CASA_DATA" "$STAGE_ROOT/casa_ctx/casa-data"
-    chmod -R a+rX "$STAGE_ROOT/casa_ctx/casa-data"
-
     echo "[build_images] Building localhost/radio-bench-casa-base:latest..."
     "$CONTAINER_CLI" build \
         ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"} \

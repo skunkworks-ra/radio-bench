@@ -45,12 +45,22 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
        done \
     && chmod -R a+rX /opt/casa-venv /opt/uv-python
 
-COPY casa-data /opt/casa-data
+# CASA data from PyPI, Earth-rotation and leap-second tables from ASTRON; nothing from NRAO.
+# The same step, with the reasons, is in images/apptainer/casa-base.def.
+RUN printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata_auto_update = False\nmeasures_auto_update = False\n' > /etc/casa/config.py \
+    && uv pip install --no-cache --no-deps --target /opt/casadata-wheel casadata==2025.9.22 \
+    && rm -rf /opt/casa-data \
+    && mv /opt/casadata-wheel/casadata/__data__ /opt/casa-data \
+    && rm -rf /opt/casadata-wheel \
+    && /opt/casa-venv/bin/python -c "from casaconfig import measures_update; measures_update('/opt/casa-data', version='./WSRT_Measures_20261119-151507.ztar', measures_site='https://iers.astron.nl/', force=True)" \
+    && grep -q 'WSRT_Measures_20261119-151507' /opt/casa-data/geodetic/readme.txt \
+    && dirs="$(cd /opt/casa-data && ls -d */)" \
+    && printf '# casadata wheel from PyPI\nversion : casadata-2025.9.22\ndate : 2025-09-22\n#\n# manifest\n%s\n' "$dirs" > /opt/casa-data/readme.txt \
+    && chmod -R a+rX /opt/casa-data
 
 ENV PATH="/opt/casa-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-RUN printf 'measurespath = "/opt/casa-data"\ndatapath = ["/opt/casa-data"]\ndata_auto_update = False\nmeasures_auto_update = False\n' > /etc/casa/config.py \
-    && printf 'export PATH="/opt/casa-venv/bin:$PATH"\nexport CASASITECONFIG="/etc/casa/config.py"\nexport TMPDIR="/var/tmp"\nexport MPLCONFIGDIR="/var/tmp/mplconfig"\nexport OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"\nexport OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"\nexport MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"\nexport NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"\n' > /etc/profile.d/casa-venv.sh \
+RUN printf 'export PATH="/opt/casa-venv/bin:$PATH"\nexport CASASITECONFIG="/etc/casa/config.py"\nexport TMPDIR="/var/tmp"\nexport MPLCONFIGDIR="/var/tmp/mplconfig"\nexport OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"\nexport OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"\nexport MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"\nexport NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"\n' > /etc/profile.d/casa-venv.sh \
     && chmod 0644 /etc/profile.d/casa-venv.sh \
     && ln -sfn /opt/casa-venv/bin/python /usr/local/bin/python \
     && ln -sfn /opt/casa-venv/bin/python3 /usr/local/bin/python3 \
